@@ -1,0 +1,61 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {"id": "P01", "name": "North wheat", "crop": "wheat"},
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [73.0800, 31.4320],
+          [73.0960, 31.4325],
+          [73.0955, 31.4460],
+          [73.0795, 31.4455],
+          [73.0800, 31.4320]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {"id": "P02", "name": "East maize", "crop": "maize"},
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [73.0980, 31.4320],
+          [73.1140, 31.4315],
+          [73.1145, 31.4450],
+          [73.0985, 31.4455],
+          [73.0980, 31.4320]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {"id": "P03", "name": "South cotton", "crop": "cotton"},
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [73.0805, 31.4160],
+          [73.0965, 31.4155],
+          [73.0960, 31.4295],
+          [73.0800, 31.4300],
+          [73.0805, 31.4160]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {"id": "P04", "name": "West citrus", "crop": "citrus"},
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [73.0985, 31.4165],
+          [73.1135, 31.4160],
+          [73.1140, 31.4290],
+          [73.0990, 31.4295],
+          [73.0985, 31.4165]
+        ]]
+      }
+    }
+  ]
+}

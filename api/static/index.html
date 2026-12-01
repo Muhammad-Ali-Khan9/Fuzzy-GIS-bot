@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Field diagnostic</title>
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #101612;
+      --panel: #17211b;
+      --line: #2c3b32;
+      --text: #e7f2ea;
+      --muted: #9bb0a3;
+      --accent: #e2b657;
+      --good: #7dcea0;
+      --bad: #e07a5f;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; }
+    body {
+      display: grid;
+      grid-template-columns: 380px 1fr;
+      background: var(--bg);
+      color: var(--text);
+      font: 15px/1.45 "Segoe UI", sans-serif;
+    }
+    aside {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      padding: 18px 18px 24px;
+      border-right: 1px solid var(--line);
+      background: var(--panel);
+      overflow: auto;
+    }
+    h1 { margin: 0; font-size: 20px; font-weight: 650; }
+    p.lead { margin: 0; color: var(--muted); }
+    #map { min-height: 100vh; }
+    label { display: block; margin-bottom: 6px; color: var(--muted); font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; }
+    select, textarea, button {
+      width: 100%;
+      border: 1px solid var(--line);
+      background: #0e1511;
+      color: var(--text);
+      border-radius: 8px;
+      font: inherit;
+    }
+    select, button { padding: 10px 12px; }
+    textarea { min-height: 72px; padding: 10px 12px; resize: vertical; }
+    button { margin-top: 8px; background: var(--accent); color: #1c1406; font-weight: 650; cursor: pointer; }
+    button:disabled { opacity: 0.6; cursor: wait; }
+    .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .metric { padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
+    .metric b { display: block; font-size: 16px; }
+    .metric span { color: var(--muted); font-size: 12px; }
+    .bar { height: 8px; border-radius: 99px; background: #0e1511; overflow: hidden; }
+    .bar i { display: block; height: 100%; background: var(--bad); }
+    .card { border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+    .card h2 { margin: 0 0 6px; font-size: 16px; }
+    ul { margin: 8px 0 0; padding-left: 18px; }
+    .status { color: var(--muted); font-size: 13px; }
+    .error { color: var(--bad); }
+  </style>
+</head>
+<body>
+  <aside>
+    <div>
+      <h1>Field diagnostic</h1>
+      <p class="lead">Click a parcel. The score comes from the database. The note is retrieved, then the local model is allowed to phrase it.</p>
+    </div>
+    <div>
+      <label for="parcel">Parcel</label>
+      <select id="parcel"></select>
+    </div>
+    <div class="metrics">
+      <div class="metric"><span>NDVI</span><b id="ndvi">–</b></div>
+      <div class="metric"><span>Moisture</span><b id="moisture">–</b></div>
+      <div class="metric"><span>Stress</span><b id="stress">–</b></div>
+    </div>
+    <div class="bar" title="Stress"><i id="stressbar" style="width:0%"></i></div>
+    <div class="card" id="result">
+      <h2>No assessment yet</h2>
+      <p class="status">Run the pipeline after Postgres is up. Weather stays empty until you set the OpenWeather key.</p>
+    </div>
+    <form id="ask">
+      <label for="question">Question</label>
+      <textarea id="question">Why does this parcel look the way it does, and what should be done?</textarea>
+      <button type="submit" id="go">Ask</button>
+    </form>
+    <p class="status" id="tiles">Tiles: waiting</p>
+  </aside>
+  <div id="map"></div>
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="https://unpkg.com/@turf/turf@7.2.0/turf.min.js"></script>
+  <script>
+    const parcelSelect = document.querySelector("#parcel");
+    const result = document.querySelector("#result");
+    const tiles = document.querySelector("#tiles");
+    let collection = { type: "FeatureCollection", features: [] };
+    let map;
+    let selectedId = null;
+
+    function featureById(id) {
+      return collection.features.find((feature) => feature.properties.id === id);
+    }
+
+    function showAssessment(props) {
+      const ndvi = props.ndvi == null ? "–" : Number(props.ndvi).toFixed(2);
+      const moisture = props.moisture_index == null ? "–" : Number(props.moisture_index).toFixed(2);
+      const stress = props.stress == null ? "–" : Number(props.stress).toFixed(2);
+      document.querySelector("#ndvi").textContent = ndvi;
+      document.querySelector("#moisture").textContent = moisture;
+      document.querySelector("#stress").textContent = stress;
+      document.querySelector("#stressbar").style.width = props.stress == null ? "0%" : `${Math.round(props.stress * 100)}%`;
+      if (!props.top_cause) {
+        result.innerHTML = "<h2>No assessment yet</h2><p class='status'>NDVI and the fuzzy score appear after the pipeline writes parcel_assessments.</p>";
+        return;
+      }
+      const weather = props.weather_description
+        ? `<p class="status">${props.weather_description}, ${props.temp_c ?? "?"}°C, humidity ${props.humidity_pct ?? "?"}%</p>`
+        : "<p class='status'>No OpenWeather row stored for this parcel yet.</p>";
+      const action = (props.actions && props.actions[0]) || "";
+      result.innerHTML = `<h2>${props.top_cause.replaceAll("_", " ")}</h2>${weather}<p>${action}</p><p class="status">Cause probability ${Number(props.cause_probability).toFixed(2)} from the stored graph, not from the model.</p>`;
+    }
+
+    function selectParcel(id, fly) {
+      const feature = featureById(id);
+      if (!feature) return;
+      selectedId = id;
+      parcelSelect.value = id;
+      showAssessment(feature.properties);
+      const source = map.getSource("selected");
+      if (source) source.setData({ type: "FeatureCollection", features: [feature] });
+      if (fly) {
+        const bounds = turf.bbox(feature);
+        map.fitBounds(bounds, { padding: 80, maxZoom: 16, duration: 600 });
+      }
+    }
+
+    function renderAnswer(body) {
+      const answer = body.answer;
+      const passages = body.passages || [];
+      const list = passages.map((item) => `<li><b>${item.cause}</b> (${item.score}): ${item.text}</li>`).join("");
+      if (!answer) {
+        result.innerHTML += `<p class="error">${body.llm_error || "The model did not answer."}</p>`;
+        if (list) result.innerHTML += `<ul>${list}</ul>`;
+        return;
+      }
+      const evidence = (answer.evidence || []).map((line) => `<li>${line}</li>`).join("");
+      result.innerHTML = `
+        <h2>${answer.diagnosis.replaceAll("_", " ")}</h2>
+        <p>${answer.action}</p>
+        <p class="status">Confidence ${Number(answer.confidence).toFixed(2)}, copied from the assessment.</p>
+        <ul>${evidence}</ul>
+        <p class="status">Retrieved notes</p>
+        <ul>${list || "<li>None indexed yet. Run the rag_index DAG.</li>"}</ul>
+        ${body.llm_error ? `<p class="error">${body.llm_error}</p>` : ""}
+      `;
+    }
+
+    async function boot() {
+      const [config, parcels] = await Promise.all([
+        fetch("/api/config").then((response) => response.json()),
+        fetch("/api/parcels").then(async (response) => {
+          if (!response.ok) throw new Error((await response.json()).detail || response.statusText);
+          return response.json();
+        }),
+      ]);
+      collection = parcels;
+      parcelSelect.innerHTML = collection.features.map((feature) => {
+        const props = feature.properties;
+        return `<option value="${props.id}">${props.id} · ${props.name}</option>`;
+      }).join("");
+      if (!collection.features.length) {
+        parcelSelect.innerHTML = "<option>No parcels in the database</option>";
+      }
+
+      map = new maplibregl.Map({
+        container: "map",
+        style: "https://tiles.openfreemap.org/styles/liberty",
+        center: config.center,
+        zoom: config.zoom,
+      });
+      map.addControl(new maplibregl.NavigationControl(), "top-right");
+      map.on("load", async () => {
+        map.addSource("ndvi", {
+          type: "raster",
+          tiles: [
+            `${config.titiler}/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?rescale=0,1&colormap_name=rdylgn&url=${encodeURIComponent(config.cog_url)}`,
+          ],
+          tileSize: 256,
+        });
+        map.addLayer({ id: "ndvi", type: "raster", source: "ndvi", paint: { "raster-opacity": 0.72 } });
+
+        let martinLayer = null;
+        try {
+          const catalog = await fetch(`${config.martin}/catalog`).then((response) => {
+            if (!response.ok) throw new Error(String(response.status));
+            return response.json();
+          });
+          const tileMap = catalog.tiles || catalog;
+          martinLayer = Object.keys(tileMap).find((key) => key !== "sprites" && key !== "fonts") || null;
+        } catch (error) {
+          martinLayer = null;
+        }
+
+        if (martinLayer) {
+          map.addSource("parcels", {
+            type: "vector",
+            tiles: [`${config.martin}/${martinLayer}/{z}/{x}/{y}`],
+          });
+          map.addLayer({
+            id: "parcel-fill",
+            type: "fill",
+            source: "parcels",
+            "source-layer": martinLayer,
+            paint: { "fill-color": "#1f6b45", "fill-opacity": 0.25 },
+          });
+          map.addLayer({
+            id: "parcel-line",
+            type: "line",
+            source: "parcels",
+            "source-layer": martinLayer,
+            paint: { "line-color": "#e7f2ea", "line-width": 1.6 },
+          });
+          tiles.textContent = `Tiles: Martin layer ${martinLayer}, TiTiler NDVI`;
+        } else {
+          map.addSource("parcels", { type: "geojson", data: collection });
+          map.addLayer({
+            id: "parcel-fill",
+            type: "fill",
+            source: "parcels",
+            paint: { "fill-color": "#1f6b45", "fill-opacity": 0.35 },
+          });
+          map.addLayer({
+            id: "parcel-line",
+            type: "line",
+            source: "parcels",
+            paint: { "line-color": "#e7f2ea", "line-width": 1.6 },
+          });
+          tiles.textContent = "Tiles: Martin is not reachable, so parcels are drawn from the database. NDVI still asks TiTiler.";
+        }
+
+        map.addSource("selected", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+        map.addLayer({
+          id: "selected-line",
+          type: "line",
+          source: "selected",
+          paint: { "line-color": "#e2b657", "line-width": 3 },
+        });
+
+        if (collection.features.length) {
+          map.fitBounds(turf.bbox(collection), { padding: 48, maxZoom: 15 });
+          selectParcel(collection.features[0].properties.id, false);
+        }
+
+        map.on("click", (event) => {
+          const point = turf.point([event.lngLat.lng, event.lngLat.lat]);
+          const hit = collection.features.find((feature) => turf.booleanPointInPolygon(point, feature));
+          if (hit) selectParcel(hit.properties.id, false);
+        });
+      });
+    }
+
+    parcelSelect.addEventListener("change", () => selectParcel(parcelSelect.value, true));
+    document.querySelector("#ask").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!selectedId) return;
+      const button = document.querySelector("#go");
+      button.disabled = true;
+      button.textContent = "Asking…";
+      try {
+        const response = await fetch("/api/query", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ parcel_id: selectedId, question: document.querySelector("#question").value }),
+        });
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.detail || response.statusText);
+        renderAnswer(body);
+      } catch (error) {
+        result.innerHTML = `<h2>Could not answer</h2><p class="error">${error.message}</p>`;
+      } finally {
+        button.disabled = false;
+        button.textContent = "Ask";
+      }
+    });
+
+    boot().catch((error) => {
+      result.innerHTML = `<h2>Database not ready</h2><p class="error">${error.message}</p>`;
+      tiles.textContent = "Start Postgres, set DATABASE_URL, then run the pipeline.";
+    });
+  </script>
+</body>
+</html>
