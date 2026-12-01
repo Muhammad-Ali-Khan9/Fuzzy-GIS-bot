@@ -1,0 +1,15 @@
+.env
+.venv/
+.venv-airflow/
+.airflow/
+.run/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+web/node_modules/
+web/.next/
+server/api.exe

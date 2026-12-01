@@ -1,0 +1,27 @@
+[project]
+name = "agri-prototype"
+version = "0.1.0"
+description = "Edge geospatial RAG prototype for precision agriculture. Airflow orchestrates, PostGIS stores, Martin and TiTiler serve tiles."
+requires-python = ">=3.11"
+dependencies = [
+  "psycopg[binary]>=3.2",
+  "python-dotenv>=1.0",
+  "shapely>=2.0",
+  "rasterio>=1.4",
+  "numpy>=1.26,<2.3",
+  "scikit-fuzzy==0.5.0",
+  "scipy>=1.11",
+  "packaging>=23",
+  "networkx>=3.2",
+  "httpx>=0.27",
+]
+
+[project.scripts]
+agri = "agri.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["agri*"]

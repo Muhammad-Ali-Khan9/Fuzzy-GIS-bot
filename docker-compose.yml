@@ -1,0 +1,60 @@
+# Martin, TiTiler, Airflow, and Ollama. Postgres stays outside this file.
+name: agri-prototype
+
+services:
+  martin:
+    image: ghcr.io/maplibre/martin:2.0.0-beta.4
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: ${MARTIN_DATABASE_URL}
+    command: ["--webui", "enable-for-all", "${MARTIN_DATABASE_URL}"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  titiler:
+    image: ghcr.io/developmentseed/titiler:latest
+    restart: unless-stopped
+    # The image runs as a non-root user, so it listens on 8080 inside the container.
+    ports:
+      - "8081:8080"
+    volumes:
+      - ./data:/data:ro
+    environment:
+      PORT: "8080"
+      WEB_CONCURRENCY: "1"
+      GDAL_DISABLE_READDIR_ON_OPEN: EMPTY_DIR
+      GDAL_INGESTED_BYTES_AT_OPEN: "32768"
+      GDAL_HTTP_MERGE_CONSECUTIVE_RANGES: "YES"
+      CPL_VSIL_CURL_ALLOWED_EXTENSIONS: ".tif,.tiff,.TIF,.TIFF"
+      VSI_CACHE: "TRUE"
+
+  airflow:
+    image: apache/airflow:2.10.5-python3.12
+    container_name: agri-airflow
+    user: root
+    restart: unless-stopped
+    entrypoint: ["bash", "-lc"]
+    command: ["sed -i 's/\\r$$//' /opt/airflow/project/scripts/start_airflow.sh && bash /opt/airflow/project/scripts/start_airflow.sh"]
+    environment:
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      DATABASE_URL: postgresql://postgres:postgres@host.docker.internal:5432/agri
+    ports:
+      - "8080:8080"
+    volumes:
+      - .:/opt/airflow/project
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+
+volumes:
+  ollama_data:
