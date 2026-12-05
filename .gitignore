@@ -1,4 +1,8 @@
 .env
+data/
+data cog/
+pakistan-latest-free.shp.zip
+gis_osm_*.prj
 .venv/
 .venv-airflow/
 .airflow/
