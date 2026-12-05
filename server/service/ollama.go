@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"agri-api/config"
@@ -46,7 +47,10 @@ func embedText(ctx context.Context, cfg config.Settings, text string) ([]float64
 	return legacy.Embedding, nil
 }
 
-func chatJSON(ctx context.Context, cfg config.Settings, system, user string) (map[string]any, error) {
+func chatJSON(ctx context.Context, cfg config.Settings, model, system, user string) (map[string]any, error) {
+	if strings.TrimSpace(model) == "" {
+		model = cfg.OllamaLLM
+	}
 	schema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -62,12 +66,12 @@ func chatJSON(ctx context.Context, cfg config.Settings, system, user string) (ma
 		"required": []string{"diagnosis", "confidence", "summary", "reason", "evidence", "action", "history", "note_alignment"},
 	}
 	body, err := postJSON(ctx, cfg.OllamaBaseURL+"/api/chat", map[string]any{
-		"model":  cfg.OllamaLLM,
+		"model":  model,
 		"stream": false,
 		"format": schema,
 		"options": map[string]any{
-			"num_ctx":     4096,
-			"num_predict": 512,
+			"num_ctx":     2048,
+			"num_predict": 256,
 		},
 		"messages": []map[string]string{
 			{"role": "system", "content": system},

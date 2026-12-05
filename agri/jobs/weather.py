@@ -228,6 +228,14 @@ def _find_polygon_id(client: httpx.Client, name: str) -> str | None:
     return None
 
 
+def _duplicate_polygon_id(message: str) -> str | None:
+    match = re.search(r"already existed polygon ['\"]?([0-9a-fA-F]+)['\"]?", message)
+    if match:
+        return match.group(1)
+        
+    return None
+
+
 def ensure_polygon(client: httpx.Client, parcel: dict) -> str:
     """Return the AgroMonitoring polygon id, creating the field if this account does not have it."""
     stored = parcel.get("agro_polygon_id")
@@ -245,6 +253,7 @@ def ensure_polygon(client: httpx.Client, parcel: dict) -> str:
             "/polygons",
             json={
                 "name": name,
+                "duplicated": True,
                 "geo_json": {
                     "type": "Feature",
                     "properties": {},
@@ -252,7 +261,11 @@ def ensure_polygon(client: httpx.Client, parcel: dict) -> str:
                 },
             },
         )
-    except RuntimeError:
+    except RuntimeError as exc:
+        reused = _duplicate_polygon_id(str(exc))
+        if reused:
+            _save_polygon_id(name, reused)
+            return reused
         existing = _find_polygon_id(client, name)
         if existing:
             _save_polygon_id(name, existing)

@@ -1,7 +1,20 @@
 .DEFAULT_GOAL := start
 
-.PHONY: start stop tiles api web airflow ollama
+.PHONY: start stop tiles api web airflow ollama models
 
+# Pick the host shell by OS: Windows → PowerShell, macOS → zsh, Linux → bash.
+ifeq ($(OS),Windows_NT)
+  RUN_SVC = powershell -NoProfile -ExecutionPolicy Bypass -File scripts/services.ps1 -Action
+else
+  UNAME_S := $(shell uname -s 2>/dev/null || echo Linux)
+  ifeq ($(UNAME_S),Darwin)
+    RUN_SVC = SERVICES_SHELL=zsh zsh scripts/services.sh
+  else
+    RUN_SVC = SERVICES_SHELL=bash bash scripts/services.sh
+  endif
+endif
+
+# Ollama starts last and pulls every model in OLLAMA_LLM_MODELS plus OLLAMA_EMBED_MODEL.
 start: tiles api web airflow ollama
 	@echo Map     http://127.0.0.1:3001
 	@echo API     http://127.0.0.1:8000
@@ -12,7 +25,7 @@ start: tiles api web airflow ollama
 	@echo Postgres stays outside this file. Start that yourself.
 
 stop:
-	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/services.ps1 -Action stop
+	$(RUN_SVC) stop
 	-docker stop agri-airflow
 	-docker stop ollama
 	docker compose stop
@@ -21,13 +34,16 @@ tiles:
 	docker compose up -d martin titiler
 
 airflow:
-	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/services.ps1 -Action airflow
+	$(RUN_SVC) airflow
 
 ollama:
-	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/services.ps1 -Action ollama
+	$(RUN_SVC) ollama
+
+models:
+	$(RUN_SVC) models
 
 api:
-	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/services.ps1 -Action api
+	$(RUN_SVC) api
 
 web:
-	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/services.ps1 -Action web
+	$(RUN_SVC) web

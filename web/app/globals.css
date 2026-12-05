@@ -107,6 +107,14 @@ body {
   background: #fff;
 }
 
+.toolbar-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .toolbar-title {
   margin: 0;
   overflow: hidden;
@@ -115,6 +123,40 @@ body {
   text-align: center;
   color: var(--muted);
   font-size: 0.85rem;
+  max-width: 100%;
+}
+
+.model-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.model-picker-label {
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.model-picker select {
+  max-width: min(220px, 52vw);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 5px 8px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.model-picker select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .toolbar-btn {
@@ -483,6 +525,22 @@ body {
   animation-delay: 0.3s;
 }
 
+.thinking-cancel {
+  margin-top: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.85rem;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0;
+}
+
+.thinking-cancel:hover {
+  color: var(--text);
+}
+
 @keyframes pulse {
   0%,
   100% {
@@ -616,6 +674,18 @@ body {
 .composer-box button:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.composer-box button.composer-cancel {
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--line);
+  font-weight: 600;
+}
+
+.composer-box button.composer-cancel:hover {
+  border-color: var(--muted);
+  background: rgba(0, 0, 0, 0.03);
 }
 
 .composer-hint {

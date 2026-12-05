@@ -28,6 +28,7 @@ class Settings:
     agromonitoring_base_url: str
     ollama_base_url: str
     ollama_llm_model: str
+    ollama_llm_models: tuple[str, ...]
     ollama_embed_model: str
     parcels_path: Path
     cog_path: Path
@@ -62,6 +63,14 @@ def get_settings() -> Settings:
         ).rstrip("/"),
         ollama_base_url=os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/"),
         ollama_llm_model=os.environ.get("OLLAMA_LLM_MODEL", "llama3.2:3b"),
+        ollama_llm_models=tuple(
+            part.strip()
+            for part in os.environ.get(
+                "OLLAMA_LLM_MODELS",
+                "llama3.2:3b,qwen3:4b,phi4-mini,gemma4:e4b",
+            ).split(",")
+            if part.strip() and "embed" not in part.strip()
+        ),
         ollama_embed_model=os.environ.get("OLLAMA_EMBED_MODEL", "nomic-embed-text"),
         parcels_path=_path("PARCELS_PATH", "data/parcels.geojson"),
         cog_path=_path("COG_PATH", "data/ndvi_sample.tif"),

@@ -18,7 +18,11 @@ def _check() -> int:
     print(f"database: {settings.database_summary()}")
     print(f"agromonitoring: {'key set' if settings.agromonitoring_configured else 'key missing'}")
     print(f"agromonitoring url: {settings.agromonitoring_base_url}")
-    print(f"ollama: {settings.ollama_base_url} model={settings.ollama_llm_model} embed={settings.ollama_embed_model}")
+    models = ", ".join(settings.ollama_llm_models) or settings.ollama_llm_model
+    print(
+        f"ollama: {settings.ollama_base_url} "
+        f"model={settings.ollama_llm_model} models=[{models}] embed={settings.ollama_embed_model}"
+    )
     print(f"parcels: {settings.parcels_path} exists={settings.parcels_path.is_file()}")
     print(f"cog: {settings.cog_path} exists={settings.cog_path.is_file()}")
     print(f"corpus: {settings.corpus_dir}")
@@ -52,6 +56,9 @@ def _pipeline() -> int:
     from agri.jobs.fkg import sync_all
 
     print(f"fkg: {sync_all()}")
+    from agri.jobs.loan_risk import refresh_all as refresh_loan_risk
+
+    print(f"loan_risk: {refresh_loan_risk()}")
     return 0
 
 
@@ -72,8 +79,15 @@ def main() -> None:
     sub.add_parser("weather", help="Fetch AgroMonitoring weather and soil for every parcel and store it")
     sub.add_parser("assess", help="Write fuzzy assessments from stored NDVI and weather")
     sub.add_parser("fkg", help="Sync fuzzy knowledge graph nodes and EXPERIENCED_STRESS / ADJACENT_TO edges")
+    sub.add_parser(
+        "risk",
+        help="Rebuild seasonal history + rule-based loan-risk scores (parcel_season_history / parcel_loan_risk)",
+    )
     sub.add_parser("index", help="Embed agronomy notes into Postgres with Ollama")
-    sub.add_parser("pipeline", help="Schema, parcels, NDVI, weather if configured, assess, then FKG sync")
+    sub.add_parser(
+        "pipeline",
+        help="Schema, parcels, NDVI, weather if configured, assess, FKG sync, then loan-risk refresh",
+    )
     sub.add_parser("serve", help="Print how to start the Go query API")
     args = parser.parse_args()
 
@@ -105,6 +119,11 @@ def main() -> None:
         from agri.jobs.fkg import sync_all
 
         print(f"fkg: {sync_all()}")
+        return
+    if args.command == "risk":
+        from agri.jobs.loan_risk import refresh_all as refresh_loan_risk
+
+        print(f"loan_risk: {refresh_loan_risk()}")
         return
     if args.command == "index":
         from agri.jobs.rag import index_corpus

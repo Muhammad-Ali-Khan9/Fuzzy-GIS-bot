@@ -7,9 +7,10 @@ import MessageBubble from "@/components/MessageBubble";
 type Props = {
   messages: ChatMessage[];
   asking: boolean;
+  onCancel?: () => void;
 };
 
-export default function ChatThread({ messages, asking }: Props) {
+export default function ChatThread({ messages, asking, onCancel }: Props) {
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -33,6 +34,11 @@ export default function ChatThread({ messages, asking }: Props) {
               <span />
               Reading the assessment and field history…
             </p>
+            {onCancel ? (
+              <button type="button" className="thinking-cancel" onClick={onCancel}>
+                Cancel
+              </button>
+            ) : null}
           </div>
         </article>
       ) : null}

@@ -22,7 +22,7 @@ if str(ROOT) not in sys.path:
 
 @dag(
     dag_id="precision_ag_pipeline",
-    description="Create tables, load parcels and NDVI, store AgroMonitoring weather and soil, then write fuzzy assessments.",
+    description="Create tables, load parcels and NDVI, store AgroMonitoring weather and soil, write fuzzy assessments, sync FKG, refresh loan risk.",
     schedule=None,
     start_date=datetime(2026, 1, 1),
     catchup=False,
@@ -85,6 +85,12 @@ def precision_ag_pipeline():
 
         return sync_all()
 
+    @task
+    def refresh_loan_risk() -> dict:
+        from agri.jobs.loan_risk import refresh_all
+
+        return refresh_all()
+
     ready = ensure_schema()
     with TaskGroup("geospatial"):
         loaded = load_parcels()
@@ -99,7 +105,9 @@ def precision_ag_pipeline():
     assessed = assess_parcels()
     ndvi >> assessed
     stored >> assessed
-    assessed >> sync_fkg()
+    fkg = sync_fkg()
+    assessed >> fkg
+    fkg >> refresh_loan_risk()
 
 
 precision_ag_pipeline()

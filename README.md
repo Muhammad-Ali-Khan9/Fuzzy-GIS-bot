@@ -2,7 +2,131 @@
 
 Airflow loads parcels, computes NDVI, stores AgroMonitoring weather and soil in Postgres, and writes a fuzzy score. Martin serves the parcel tiles. TiTiler serves the NDVI raster. Ollama runs in Docker with `make start`. Postgres is the one you start.
 
-Sample fields sit near 31.43 N, 73.10 E. They are synthetic polygons, not a real cadastre.
+Sample fields sit near 31.43 N, 73.10 E. They are synthetic polygons, not a real cadastre. Farmland samples can also be built from OpenStreetMap landuse polygons across Pakistan (see Tech stack below).
+
+## Tech stack and third-party services
+
+This prototype is a local stack: your Postgres stays on the host, Docker runs the map/tile/AI sidecars, Python owns the pipeline and fuzzy scoring, Go owns the query API, and Next.js owns the map + chat UI.
+
+### Architecture at a glance
+
+| Layer | Role | Primary tech |
+|---|---|---|
+| Map & chat UI | Parcel map, field workspace, diagnostic chat | Next.js 15, React 19, MapLibre GL, Turf.js |
+| Query API | Parcels, Agro catalog, graph, chats, RAG + Ollama answers | Go 1.24, `pgx`, stdlib HTTP |
+| Data pipeline | Schema, parcels, NDVI, weather, assessments, FKG, seasonal loan risk, RAG index | Python 3, `agri` package, Apache Airflow 2.10 |
+| Database | Geometry, time series, assessments, embeddings, chat | PostgreSQL + PostGIS |
+| Vector tiles | Serve `parcels` as MVT | Martin |
+| Raster tiles | Preview / serve NDVI COG | TiTiler (GDAL) |
+| Local LLM / embeddings | Narrative JSON answers and corpus vectors | Ollama |
+| External field API | Weather, soil, NDVI history, UV, satellite scenes | AgroMonitoring (OpenWeather) |
+| Basemap | Background map style and tiles | OpenFreeMap (Liberty style) |
+| Parcel geometry source (optional) | OSM farmland polygons for Pakistan samples | Geofabrik / OpenStreetMap |
+
+### Application runtimes
+
+**Frontend (`web/`)**
+
+- **Next.js 15** + **React 19** + **TypeScript** — app shell on port `3001`; proxies `/api/*` to the Go API
+- **MapLibre GL** — interactive map, parcel fill/outline, selection
+- **Turf.js** (`@turf/bbox`, `@turf/boolean-point-in-polygon`, `@turf/helpers`) — click-in-polygon and fit-bounds; not used for topology analysis
+- **OpenFreeMap** — basemap style `https://tiles.openfreemap.org/styles/liberty` (OSM-derived tiles; no Mapbox token)
+
+**API (`server/`)**
+
+- **Go 1.24** HTTP service on port `8000`
+- **`github.com/jackc/pgx/v5`** — Postgres access
+- **`github.com/joho/godotenv`** — loads `.env`
+- Calls **Ollama** (`/api/chat` with a JSON `format` schema, `/api/embed` for RAG) and returns pinned/sanitized answers
+
+**Pipeline (`agri/`, `airflow/`)**
+
+- **Python 3** package installed with `pip install -e .`
+- **Apache Airflow 2.10.5** — DAGs `precision_ag_pipeline` and `rag_index` (Compose image or a host venv)
+- Key libraries: **psycopg**, **Shapely**, **rasterio**, **NumPy**, **SciPy**, **scikit-fuzzy**, **NetworkX**, **httpx**, **pyshp**, **python-dotenv**
+- Optional FastAPI/Uvicorn appear in `requirements.txt` for local helpers; the production-facing API for the map is the Go service
+
+### Data stores and geospatial services
+
+| Service | How it runs | Port / access | What it does here |
+|---|---|---|---|
+| **PostgreSQL + PostGIS** | Host-managed (not in Compose) | `DATABASE_URL` | Parcels, Agro time series, assessments, FKG nodes/edges, agronomy embeddings, chat threads |
+| **Martin** | Docker `ghcr.io/maplibre/martin:2.0.0-beta.4` | `3000` | Vector tiles from PostGIS `parcels`; catalog at `/catalog` |
+| **TiTiler** | Docker `ghcr.io/developmentseed/titiler` | `8081` → container `8080` | Cloud-Optimized GeoTIFF endpoints for NDVI preview/tiles (`./data` mounted read-only at `/data`) |
+| **Ollama** | Docker `ollama/ollama` (GPU via `gpus: all` when NVIDIA/WSL2 is set up) | `11434` | Local chat models (`OLLAMA_LLM_MODELS` picker + `OLLAMA_LLM_MODEL` default) and embed model (`OLLAMA_EMBED_MODEL`, default `nomic-embed-text`) |
+| **Airflow** | Docker `apache/airflow:2.10.5-python3.12` | `8080` | Triggers the same Python jobs as `python -m agri …` |
+
+Postgres is intentionally outside Compose so Docker Desktop networking stays simple on Windows (`host.docker.internal` / `docker.for.win.localhost` for Martin and Airflow).
+
+### Third-party APIs and data providers
+
+**AgroMonitoring** ([api.agromonitoring.com](https://agromonitoring.com/) / OpenWeather Agro API)
+
+- Auth: `AGROMONITORING_API_KEY` in `.env`
+- Used by `agri/jobs/weather.py` to register parcel polygons and pull the catalog: current/forecast/history weather, soil, NDVI history, UV, accumulated temperature/precipitation, and satellite scene search + zonal stats
+- Free-plan limits apply (some history endpoints may return errors; rows are still stored with `ok` false)
+- Imagery PNG/GeoTIFF links remain remote URLs; the key is stripped before the Go API returns them to the UI
+
+**OpenStreetMap / Geofabrik**
+
+- Optional farmland sample build: Geofabrik Pakistan landuse shapefile → `scripts/build_farmland_sample.py` → `data/pakistan_farmland_sample.geojson` (`PARCELS_PATH`)
+- OSM data is © OpenStreetMap contributors (ODbL). Geofabrik redistributes country extracts for offline use
+
+**OpenFreeMap**
+
+- Public basemap styles/tiles for MapLibre; no API key in this repo
+- Used only as the visual basemap under Martin parcel layers and TiTiler overlays
+
+### Local AI models (via Ollama)
+
+| Model env | Default | Purpose |
+|---|---|---|
+| `OLLAMA_LLM_MODEL` | `llama3.2:3b` | Default chat model when the UI does not send `model` |
+| `OLLAMA_LLM_MODELS` | `llama3.2:3b,qwen3:4b,phi4-mini,gemma4:e4b` | Allowlist for the chat model picker (`GET /api/models`, `POST /api/query` body field `model`) |
+| `OLLAMA_EMBED_MODEL` | `nomic-embed-text` | Embeds `data/corpus` into `agronomy_chunks` and embeds query text for cause-aware RAG (not in the chat picker) |
+
+| Chat model | Typical use on ~4 GB GPUs |
+|---|---|
+| `llama3.2:3b` | Fast answers; light VRAM |
+| `qwen3:4b` | Strong structured JSON / instruction following |
+| `phi4-mini` | Sharper reasoning when notes conflict |
+| `gemma4:e4b` | Richer extraction; keep prompts short |
+
+`make start` / `make ollama` starts the Ollama container and pulls every model in `OLLAMA_LLM_MODELS` plus `OLLAMA_EMBED_MODEL` (already-pulled models are skipped quickly). Use `make models` to pull without restarting the rest of the stack. Models still marked unavailable in the UI are allowlisted but not installed yet. The Go API sets a JSON `format` schema and caps generation (`num_ctx` 2048 / `num_predict` 256) so small local models stay structured.
+
+**Ollama GPU (Docker Desktop on Windows):** the `ollama` service requests `gpus: all`. You need an NVIDIA GPU, current Game Ready/Studio drivers with WSL support, and Docker Desktop using the **WSL 2** engine. After `docker compose up -d --force-recreate ollama`, logs should show a non-zero `total_vram` (not `library=cpu` only). If VRAM stays `0 B`, fix Docker GPU passthrough or run Ollama on the Windows host instead.
+
+### Geospatial and scoring libraries (Python)
+
+| Library | Use |
+|---|---|
+| **Shapely** | Geometry load/validate when ingesting GeoJSON parcels |
+| **rasterio** + **NumPy** | Zonal NDVI from sample / COG rasters |
+| **pyshp** | Read Geofabrik `.shp` when building the Pakistan farmland sample |
+| **scikit-fuzzy** + **SciPy** | Membership functions and cause scoring in `agri/fuzzy_engine.py` |
+| **NetworkX** | Cause-graph style relationships feeding assessments / FKG sync |
+| **httpx** | AgroMonitoring and Ollama HTTP clients from the pipeline |
+
+### What is *not* a third-party cloud dependency
+
+- No hosted LLM API (OpenAI, Anthropic, etc.) — narrative and embeddings are local Ollama
+- No Mapbox / Google Maps token — MapLibre + OpenFreeMap
+- No managed vector DB — embeddings live in Postgres (`agronomy_chunks.embedding`)
+- No cloud warehouse — all operational state is in your local PostGIS database
+
+### Default local ports
+
+| Port | Service |
+|---|---|
+| `3001` | Next.js map / chat |
+| `8000` | Go API |
+| `3000` | Martin vector tiles |
+| `8081` | TiTiler |
+| `8080` | Airflow UI |
+| `11434` | Ollama |
+| `5432` | PostgreSQL (host) |
+
+`make start` brings up Compose services, the Go API, Next.js, and Ollama (including a pull of all configured chat/embed models). The Makefile picks the host helper by OS: PowerShell (`scripts/services.ps1`) on Windows, `zsh scripts/services.sh` on macOS, and `bash scripts/services.sh` on Linux. Postgres remains a separate process you start yourself.
 
 ## What you connect
 
@@ -52,7 +176,7 @@ python scripts\make_sample_ndvi.py
 
 ## Run the workflow
 
-The DAG `precision_ag_pipeline` is the run. It applies the schema, loads `data/parcels.geojson`, writes zonal NDVI, stores the AgroMonitoring catalog for each parcel, writes `parcel_assessments`, then syncs the fuzzy knowledge graph (`fkg_nodes` / `fkg_edges`: `EXPERIENCED_STRESS` and `ADJACENT_TO`). `rag_index` embeds `data/corpus` with Ollama. Neither DAG has a schedule, so nothing calls the API until you trigger it. `GET /api/parcels/{id}/graph` returns that parcel’s triples. `python -m agri fkg` refreshes the graph without a full pipeline.
+The DAG `precision_ag_pipeline` is the run. It applies the schema, loads `data/parcels.geojson`, writes zonal NDVI, stores the AgroMonitoring catalog for each parcel, writes `parcel_assessments`, syncs the fuzzy knowledge graph (`fkg_nodes` / `fkg_edges`: `EXPERIENCED_STRESS` and `ADJACENT_TO`), then rebuilds seasonal history and rule-based loan-risk scores (`parcel_season_history` / `parcel_loan_risk`). `rag_index` embeds `data/corpus` with Ollama. Neither DAG has a schedule, so nothing calls the API until you trigger it. `GET /api/parcels/{id}/graph` returns that parcel’s triples. `GET /api/parcels/{id}/risk` returns seasonal history plus the history-based risk label. `python -m agri fkg` and `python -m agri risk` refresh those pieces without a full pipeline.
 
 ```powershell
 $env:AIRFLOW_HOME = "d:\Dr Khurram research\prototype\.airflow"
@@ -78,7 +202,10 @@ python -m agri pipeline
 python -m agri index
 python -m agri weather
 python -m agri assess
+python -m agri risk
 ```
+
+Example evaluation SQL (all commented) lives in `sql/005_loan_risk_queries.sql`. After `python -m agri risk`, uncomment and run those queries in pgAdmin or `psql` for portfolio counts, NDVI trends, expert-vs-rule correlation, and case studies.
 
 ## Tiles and the map
 
@@ -129,7 +256,7 @@ Example:
 
 ## Schema
 
-Defined in `sql/001_init.sql` plus later files such as `sql/002_chat_threads.sql`. Run `python -m agri init-db` to apply every `sql/*.sql` file in order. Each write inserts a new row with its timestamp. The map and the score read the newest row. `agronomy_chunks` is not tied to a parcel. Chat history lives in `chat_threads` / `chat_messages`. Child rows cascade when a parcel or thread is deleted.
+Defined in `sql/001_init.sql` plus later files such as `sql/002_chat_threads.sql`, `sql/003_fkg.sql`, and `sql/004_loan_risk.sql`. Run `python -m agri init-db` to apply every `sql/*.sql` file in order. Each write inserts a new row with its timestamp. The map and the score read the newest row. `agronomy_chunks` is not tied to a parcel. Chat history lives in `chat_threads` / `chat_messages`. Seasonal aggregates and rule-based loan risk live in `parcel_season_history` / `parcel_loan_risk` (optional `expert_risk` 1–5 for paper labels). Child rows cascade when a parcel or thread is deleted.
 
 ```mermaid
 erDiagram
@@ -146,6 +273,8 @@ erDiagram
     satellite_scenes ||--o{ satellite_stats : has
     satellite_scenes ||--o{ satellite_assets : has
     parcels ||--o| parcel_assessments : has
+    parcels ||--o{ parcel_season_history : has
+    parcels ||--o| parcel_loan_risk : has
 
     parcels {
         text id PK
@@ -339,9 +468,11 @@ Those fields are stored in `parcel_assessments` and treated as authoritative by 
 
 ### 2. Constrained explanation
 
-`POST /api/query` does not ask Ollama to diagnose from scratch. It asks Ollama to explain the stored assessment using:
+`POST /api/query` does not ask Ollama to diagnose from scratch. It asks Ollama to explain the stored assessment and the history-based loan risk using:
 
 - the pinned assessment
+- the pinned `loan_risk` row (label, score, rule, stressed seasons, streak, NDVI trend)
+- seasonal history aggregates
 - the parcel's dated API history
 - the parcel knowledge graph
 - cause-aligned agronomy notes
@@ -351,8 +482,9 @@ The API then pins key fields again after the model returns:
 - `answer.diagnosis = assessment.top_cause`
 - `answer.confidence = assessment.cause_probability`
 - `answer.action = assessment.actions[0]` when available
+- `answer.loan_risk_label` / `answer.loan_risk_score` from `parcel_loan_risk`
 
-This double pinning matters because users ask in generic language. A farmer or loan officer may type "What is wrong?" or "What should be done?" rather than "Does the moisture index support water stress?" The backend therefore has to keep the explanation aligned even when the wording is vague.
+This double pinning matters because users ask in generic language. A farmer or loan officer may type "What is wrong?" or "What should be done?" rather than "Does the moisture index support water stress?" The backend therefore has to keep the explanation aligned even when the wording is vague. Risk narrative stays pinned to the rule score the same way diagnosis stays pinned to fuzzy assessment.
 
 The Ollama JSON schema also asks for display fields:
 

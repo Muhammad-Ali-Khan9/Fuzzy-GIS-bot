@@ -8,9 +8,17 @@ type Props = {
   disabled: boolean;
   onChange: (value: string) => void;
   onSubmit: () => void;
+  onCancel: () => void;
 };
 
-export default function ChatComposer({ value, asking, disabled, onChange, onSubmit }: Props) {
+export default function ChatComposer({
+  value,
+  asking,
+  disabled,
+  onChange,
+  onSubmit,
+  onCancel,
+}: Props) {
   const areaRef = useRef<HTMLTextAreaElement>(null);
 
   function handleSubmit(event: FormEvent) {
@@ -20,6 +28,11 @@ export default function ChatComposer({ value, asking, disabled, onChange, onSubm
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Escape" && asking) {
+      event.preventDefault();
+      onCancel();
+      return;
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       if (disabled || asking || !value.trim()) return;
@@ -39,11 +52,21 @@ export default function ChatComposer({ value, asking, disabled, onChange, onSubm
           onKeyDown={onKeyDown}
           disabled={asking}
         />
-        <button type="submit" disabled={asking || disabled || !value.trim()} aria-label="Send">
-          {asking ? "…" : "Send"}
-        </button>
+        {asking ? (
+          <button type="button" className="composer-cancel" onClick={onCancel} aria-label="Cancel request">
+            Cancel
+          </button>
+        ) : (
+          <button type="submit" disabled={disabled || !value.trim()} aria-label="Send">
+            Send
+          </button>
+        )}
       </div>
-      <p className="composer-hint">Enter to send · Shift+Enter for a new line · Score comes from fuzzy assessment</p>
+      <p className="composer-hint">
+        {asking
+          ? "Generating… Escape or Cancel stops the request"
+          : "Enter to send · Shift+Enter for a new line · Score comes from fuzzy assessment"}
+      </p>
     </form>
   );
 }

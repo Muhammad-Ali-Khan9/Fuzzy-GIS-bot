@@ -56,7 +56,10 @@ function DiagnosisBlock({ answer }: { answer: QueryResponse }) {
       <p>
         <b>Recommended action:</b> {body.action}
       </p>
-      <p className="muted">Confidence {num(body.confidence)}, copied from the assessment.</p>
+      <p className="muted">
+        Confidence {num(body.confidence)}, copied from the assessment
+        {answer.model ? ` · ${answer.model}` : ""}.
+      </p>
       {body.history ? <p>{body.history}</p> : null}
       {body.note_alignment ? <p className="muted">{body.note_alignment}</p> : null}
       {evidence.length ? (

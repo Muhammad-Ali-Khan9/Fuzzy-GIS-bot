@@ -47,6 +47,7 @@ export type Passage = {
 };
 
 export type QueryResponse = {
+  model?: string;
   answer: {
     diagnosis: string;
     confidence: number;
@@ -59,4 +60,14 @@ export type QueryResponse = {
   } | null;
   passages: Passage[];
   llm_error: string | null;
+};
+
+export type ModelsResponse = {
+  default: string;
+  embed: string;
+  models: Array<{
+    id: string;
+    label?: string;
+    available: boolean;
+  }>;
 };

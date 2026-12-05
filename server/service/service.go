@@ -18,12 +18,14 @@ import (
 
 const systemPrompt = `## Role and Objective
 You are a field diagnostic compiler for one farm parcel.
-Your job is to explain the pinned fuzzy assessment in plain language.
-You do not invent a new diagnosis or a new treatment plan.
+Your job is to explain the pinned fuzzy assessment and the pinned history-based loan risk score in plain language.
+You do not invent a new diagnosis, a new treatment plan, or a new risk label.
 
 ## Context
-The user JSON contains assessment, field_history, knowledge_graph, and notes.
-assessment.top_cause, assessment.cause_probability, and assessment.actions are authoritative.
+The user JSON contains assessment, loan_risk, seasonal_history, field_history, knowledge_graph, and notes.
+assessment.top_cause, assessment.cause_probability, and assessment.actions are authoritative for the current diagnosis.
+loan_risk.risk_label, loan_risk.risk_score, and loan_risk.risk_rule are authoritative for multi-season loan risk. Explain them; do not replace them.
+seasonal_history lists per-season NDVI, moisture, stress, top_cause, rainfall, and temperature when stored.
 field_history contains only dated stored readings. Read it from oldest to newest.
 knowledge_graph contains only listed triples and their props.
 notes support the matching cause; notes for other causes are contradictory background only.
@@ -35,8 +37,8 @@ confidence: copy assessment.cause_probability exactly.
 action: copy assessment.actions[0] when present, otherwise the matching-cause note action.
 summary: exactly 1 sentence that answers whether the crop looks stressed or okay. Do not restate the action. Do not invent timing such as today or tonight.
 reason: 1 or 2 sentences that cite only NDVI and moisture for the pinned cause. Put all recommendations only in action.
-history: exactly 1 complete sentence about stored readings or graph season facts. Never return a bare season name, timestamp, or label. Do not invent machine-learning or generic model explanations.
-evidence: 2 to 5 complete sentences. Quote NDVI, moisture, dated field_history readings when any exist, one graph fact when any exist, and one short phrase from the matching note. If field_history has no readings, say that no dated API history is stored yet. If notes do not support the cause, say so here and still keep the assessment action. Do not ask the user clarifying questions.
+history: exactly 1 complete sentence about seasonal_history or loan_risk facts (stressed seasons, streak, NDVI trend, or risk_label). Never return a bare season name, timestamp, or label. Do not invent machine-learning or generic model explanations.
+evidence: 2 to 5 complete sentences. Quote NDVI, moisture, dated field_history or seasonal_history readings when any exist, the pinned loan_risk.risk_label and risk_score when present, one graph fact when any exist, and one short phrase from the matching note. If field_history has no readings, say that no dated API history is stored yet. If notes do not support the cause, say so here and still keep the assessment action. Do not ask the user clarifying questions.
 note_alignment: exactly 1 sentence saying whether the retrieved notes support the pinned cause.
 
 ## Tone
@@ -45,26 +47,28 @@ Avoid slang and exclamation marks.
 Keep each narrative field under three sentences.
 
 ## Guardrails
-Use only facts present in assessment, field_history, knowledge_graph, and notes.
+Use only facts present in assessment, loan_risk, seasonal_history, field_history, knowledge_graph, and notes.
 Put advice only in action.
 Use only numbers and dates present in the input.
+Never invent a different loan risk class than loan_risk.risk_label.
 If knowledge_graph has EXPERIENCED_STRESS or ADJACENT_TO triples, mention those season or neighbor facts only through their props.
 Past irrigation, fertilizer, spraying, scouting, or inspection may be mentioned only when that exact event appears in field_history.
 Extra cause names such as salt stress, nitrogen, heat, pests, waterlogging, or root rot may appear only as a short caution from the matching note, never as a replacement diagnosis or inside reason.
 
 ## Examples
 Example A:
-assessment.top_cause=water_stress, ndvi=0.28, moisture=0.31, season=Kharif_2026
+assessment.top_cause=water_stress, ndvi=0.28, moisture=0.31, loan_risk.risk_label=high, seasons_stressed=2
 Good summary: This crop looks stressed rather than okay.
 Good reason: NDVI is 0.28 and moisture index is 0.31, which supports water stress.
-Good history: The Kharif 2026 stress record supports the current water stress assessment.
+Good history: Two of the stored seasons were stressed, so the history-based loan risk stays high.
 Bad reason: Irrigate immediately and watch for root rot if the soil is too wet.
 Bad history: Kharif_2026
 
 Example B:
-assessment.top_cause=healthy, ndvi=0.72, moisture=0.55
+assessment.top_cause=healthy, ndvi=0.72, moisture=0.55, loan_risk.risk_label=low
 Good summary: This crop looks okay based on the current assessment.
 Good reason: NDVI is 0.72 and moisture index is 0.55, which supports healthy.
+Good history: Seasonal history shows no recent stress streak, matching the low loan risk label.
 `
 
 const hourlyWeatherLimit = 168
@@ -176,7 +180,11 @@ func (s *Service) Products(ctx context.Context, parcelID string) (map[string]any
 	return map[string]any{"parcel_id": parcelID, "calls": calls}, nil
 }
 
-func (s *Service) Answer(ctx context.Context, parcelID, question string) (map[string]any, error) {
+func (s *Service) Answer(ctx context.Context, parcelID, question, model string) (map[string]any, error) {
+	llmModel, err := s.cfg.ResolveLLM(model)
+	if err != nil {
+		return nil, err
+	}
 	collection, err := s.Parcels(ctx)
 	if err != nil {
 		return nil, err
@@ -222,19 +230,23 @@ func (s *Service) Answer(ctx context.Context, parcelID, question string) (map[st
 		return nil, err
 	}
 	graph, graphErr := s.graphForPrompt(ctx, parcelID)
-	userBlock, err := json.MarshalIndent(map[string]any{
-		"question":         question,
-		"assessment":       assessment,
-		"field_history":    timeline,
-		"knowledge_graph":  graph,
-		"notes":            passages,
-	}, "", "  ")
+	loanRisk, seasons, riskErr := s.loanRiskBundle(ctx, parcelID)
+	// Compact JSON + trimmed history keeps prompts inside num_ctx on small GPUs.
+	userBlock, err := json.Marshal(map[string]any{
+		"question":          question,
+		"assessment":        assessment,
+		"loan_risk":         loanRisk,
+		"seasonal_history":  compactSeasonalHistory(seasons),
+		"field_history":     compactFieldHistory(timeline),
+		"knowledge_graph":   graph,
+		"notes":             passages,
+	})
 	if err != nil {
 		return nil, err
 	}
 	var answer any
 	var llmErr error
-	raw, chatErr := chatJSON(ctx, s.cfg, systemPrompt, string(userBlock))
+	raw, chatErr := chatJSON(ctx, s.cfg, llmModel, systemPrompt, string(userBlock))
 	if chatErr != nil {
 		llmErr = chatErr
 	} else {
@@ -244,6 +256,12 @@ func (s *Service) Answer(ctx context.Context, parcelID, question string) (map[st
 			raw["action"] = pinned
 		}
 		answer = sanitizeAnswer(raw, assessment, graph)
+		if pinnedRisk, ok := loanRisk["risk_label"].(string); ok && pinnedRisk != "" {
+			if m, ok := answer.(map[string]any); ok {
+				m["loan_risk_label"] = pinnedRisk
+				m["loan_risk_score"] = loanRisk["risk_score"]
+			}
+		}
 	}
 	var llmError any
 	if searchErr != nil {
@@ -256,6 +274,13 @@ func (s *Service) Answer(ctx context.Context, parcelID, question string) (map[st
 			llmError = graphErr.Error()
 		}
 	}
+	if riskErr != nil {
+		if llmError != nil {
+			llmError = fmt.Sprintf("%s; %s", llmError, riskErr.Error())
+		} else {
+			llmError = riskErr.Error()
+		}
+	}
 	if llmErr != nil {
 		if llmError != nil {
 			llmError = fmt.Sprintf("%s; %s", llmError, llmErr.Error())
@@ -264,15 +289,71 @@ func (s *Service) Answer(ctx context.Context, parcelID, question string) (map[st
 		}
 	}
 	return map[string]any{
-		"parcel_id":        parcelID,
-		"name":             name,
-		"crop":             crop,
-		"assessment":       assessment,
-		"knowledge_graph":  graph,
-		"passages":         passages,
-		"answer":           answer,
-		"llm_error":        llmError,
+		"parcel_id":         parcelID,
+		"name":              name,
+		"crop":              crop,
+		"model":             llmModel,
+		"assessment":        assessment,
+		"loan_risk":         loanRisk,
+		"seasonal_history":  seasons,
+		"knowledge_graph":   graph,
+		"passages":          passages,
+		"answer":            answer,
+		"llm_error":         llmError,
 	}, nil
+}
+
+func (s *Service) ParcelRisk(ctx context.Context, parcelID string) (map[string]any, error) {
+	exists, err := s.repo.ParcelExists(ctx, parcelID)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, ErrUnknownParcel
+	}
+	loanRisk, seasons, err := s.loanRiskBundle(ctx, parcelID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"parcel_id":        parcelID,
+		"loan_risk":        loanRisk,
+		"seasonal_history": seasons,
+	}, nil
+}
+
+func (s *Service) loanRiskBundle(ctx context.Context, parcelID string) (map[string]any, []map[string]any, error) {
+	risk, err := s.repo.LoanRisk(ctx, parcelID)
+	if err != nil {
+		return map[string]any{
+			"parcel_id":  parcelID,
+			"risk_label": "insufficient",
+			"note":       "loan risk table unavailable; run python -m agri risk",
+		}, []map[string]any{}, err
+	}
+	history, histErr := s.repo.SeasonHistory(ctx, parcelID)
+	if histErr != nil {
+		return repo.LoanRiskMap(risk), []map[string]any{}, histErr
+	}
+	seasons := repo.SeasonHistoryMaps(history)
+	if risk == nil {
+		return map[string]any{
+			"parcel_id":  parcelID,
+			"risk_label": "insufficient",
+			"risk_score": 0.0,
+			"risk_rule":  "not_refreshed",
+			"note":       "run python -m agri risk after assessments",
+		}, seasons, nil
+	}
+	return repo.LoanRiskMap(risk), seasons, nil
+}
+
+func compactSeasonalHistory(seasons []map[string]any) []map[string]any {
+	const maxSeasons = 6
+	if len(seasons) <= maxSeasons {
+		return seasons
+	}
+	return seasons[len(seasons)-maxSeasons:]
 }
 
 func (s *Service) graphForPrompt(ctx context.Context, parcelID string) (map[string]any, error) {
@@ -309,6 +390,10 @@ func (s *Service) graphForPrompt(ctx context.Context, parcelID string) (map[stri
 			})
 		}
 	}
+	const maxTriples = 8
+	if len(triples) > maxTriples {
+		triples = triples[:maxTriples]
+	}
 	return map[string]any{
 		"parcel_id": parcelID,
 		"node_id":   full["node_id"],
@@ -343,7 +428,7 @@ func (s *Service) searchPassages(ctx context.Context, question, cause string) ([
 				"id":          chunk.ID,
 				"cause":       chunk.Cause,
 				"source_file": chunk.SourceFile,
-				"text":        chunk.Body,
+				"text":        truncateRunes(chunk.Body, 500),
 			},
 		})
 	}
@@ -361,7 +446,7 @@ func (s *Service) searchPassages(ctx context.Context, question, cause string) ([
 	if len(supporting) > 0 {
 		selected = supporting
 	}
-	limit := 3
+	limit := 2
 	if len(selected) < limit {
 		limit = len(selected)
 	}
@@ -775,6 +860,22 @@ func defaultEvidence(assessment map[string]any) []string {
 		out = append(out, fmt.Sprintf("Moisture index is %s.", moisture))
 	}
 	return out
+}
+
+func truncateRunes(text string, max int) string {
+	text = strings.TrimSpace(text)
+	if max <= 0 || text == "" {
+		return text
+	}
+	runes := []rune(text)
+	if len(runes) <= max {
+		return text
+	}
+	cut := max
+	for cut > 0 && unicode.IsSpace(runes[cut-1]) {
+		cut--
+	}
+	return strings.TrimSpace(string(runes[:cut])) + "…"
 }
 
 func firstAction(actions any) string {

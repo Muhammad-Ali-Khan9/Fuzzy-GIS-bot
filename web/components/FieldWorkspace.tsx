@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import type { ParcelCollection, QueryResponse } from "@/lib/types";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ModelsResponse, ParcelCollection, QueryResponse } from "@/lib/types";
 import {
   ChatMessage,
   ChatThread,
@@ -21,17 +21,34 @@ import ChatThreadView from "@/components/ChatThread";
 import ChatComposer from "@/components/ChatComposer";
 import ChatHistory from "@/components/ChatHistory";
 import ChatToolbar from "@/components/ChatToolbar";
+import type { ChatModelOption } from "@/components/ModelPicker";
 
 const EMPTY: ParcelCollection = { type: "FeatureCollection", features: [] };
 
 const DEFAULT_QUESTION =
   "Why does this parcel look the way it does, and what should be done?";
 
+const MODEL_STORAGE_KEY = "agri.chat.model";
+
+const FALLBACK_MODELS: ChatModelOption[] = [
+  { id: "llama3.2:3b", label: "Fast entity/relation style answers; light VRAM", available: true },
+  { id: "qwen3:4b", label: "Strong structured JSON and instruction following", available: true },
+  { id: "phi4-mini", label: "Sharper reasoning when notes or signals conflict", available: true },
+  { id: "gemma4:e4b", label: "Richer extraction; keep prompts short on 4 GB GPUs", available: true },
+];
+
 function parcelLabel(collection: ParcelCollection, id: string | null): string | null {
   if (!id) return null;
   const feature = collection.features.find((item) => item.properties.id === id);
   if (!feature) return id;
   return `${feature.properties.id} · ${feature.properties.name}`;
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === "AbortError") ||
+    (error instanceof Error && error.name === "AbortError")
+  );
 }
 
 export default function FieldWorkspace() {
@@ -45,6 +62,54 @@ export default function FieldWorkspace() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [threads, setThreads] = useState<ChatThread[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [models, setModels] = useState<ChatModelOption[]>(FALLBACK_MODELS);
+  const [model, setModel] = useState(() => {
+    if (typeof window === "undefined") return FALLBACK_MODELS[0].id;
+    return window.localStorage.getItem(MODEL_STORAGE_KEY) || FALLBACK_MODELS[0].id;
+  });
+  const queryAbortRef = useRef<AbortController | null>(null);
+
+  const chooseModel = useCallback((next: string) => {
+    setModel(next);
+    try {
+      window.localStorage.setItem(MODEL_STORAGE_KEY, next);
+    } catch {
+      // ignore quota / private mode
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const response = await fetch("/api/models");
+        if (!response.ok) return;
+        const body = (await response.json()) as ModelsResponse;
+        if (cancelled || !body.models?.length) return;
+        setModels(body.models);
+        setModel((current) => {
+          const preferred = current || body.default;
+          const match = body.models.find((item) => item.id === preferred && item.available);
+          if (match) return match.id;
+          const fallback =
+            body.models.find((item) => item.id === body.default) ||
+            body.models.find((item) => item.available) ||
+            body.models[0];
+          try {
+            window.localStorage.setItem(MODEL_STORAGE_KEY, fallback.id);
+          } catch {
+            // ignore
+          }
+          return fallback.id;
+        });
+      } catch {
+        // keep local fallback list
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const selected = useMemo(
     () => parcels.features.find((feature) => feature.properties.id === selectedId) ?? null,
@@ -109,13 +174,24 @@ export default function FieldWorkspace() {
     [activeThreadId, save],
   );
 
+  const cancelAsk = useCallback(() => {
+    queryAbortRef.current?.abort();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      queryAbortRef.current?.abort();
+    };
+  }, []);
+
   const startNewChat = useCallback(() => {
+    cancelAsk();
     const thread = createThread(selectedId, parcelLabel(parcels, selectedId));
     setActiveThreadId(thread.id);
     setQuestion(DEFAULT_QUESTION);
     setHistoryOpen(false);
     void save(thread);
-  }, [parcels, save, selectedId]);
+  }, [cancelAsk, parcels, save, selectedId]);
 
   const onParcels = useCallback((collection: ParcelCollection, error: string | null) => {
     setParcels(collection);
@@ -149,6 +225,7 @@ export default function FieldWorkspace() {
   );
 
   function openThread(id: string) {
+    cancelAsk();
     const thread = threads.find((item) => item.id === id);
     if (!thread) return;
     setActiveThreadId(id);
@@ -192,6 +269,10 @@ export default function FieldWorkspace() {
     const asked = question.trim();
     const label = parcelLabel(parcels, selectedId);
     setQuestion(DEFAULT_QUESTION);
+
+    queryAbortRef.current?.abort();
+    const controller = new AbortController();
+    queryAbortRef.current = controller;
     setAsking(true);
 
     const userMessage: ChatMessage = { id: newId(), role: "user", text: asked };
@@ -212,10 +293,12 @@ export default function FieldWorkspace() {
       const response = await fetch("/api/query", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ parcel_id: selectedId, question: asked }),
+        body: JSON.stringify({ parcel_id: selectedId, question: asked, model }),
+        signal: controller.signal,
       });
       if (!response.ok) throw new Error(await readError(response));
       const payload = (await response.json()) as QueryResponse;
+      if (controller.signal.aborted) return;
       patchActive((thread) => ({
         ...thread,
         messages: [
@@ -230,6 +313,22 @@ export default function FieldWorkspace() {
         updatedAt: Date.now(),
       }));
     } catch (error) {
+      if (isAbortError(error)) {
+        patchActive((thread) => ({
+          ...thread,
+          messages: [
+            ...thread.messages,
+            {
+              id: newId(),
+              role: "assistant",
+              kind: "error",
+              text: "Request cancelled.",
+            },
+          ],
+          updatedAt: Date.now(),
+        }));
+        return;
+      }
       patchActive((thread) => ({
         ...thread,
         messages: [
@@ -248,6 +347,9 @@ export default function FieldWorkspace() {
         updatedAt: Date.now(),
       }));
     } finally {
+      if (queryAbortRef.current === controller) {
+        queryAbortRef.current = null;
+      }
       setAsking(false);
     }
   }
@@ -266,6 +368,10 @@ export default function FieldWorkspace() {
         <section className="chat-pane" aria-label="Field chat">
           <ChatToolbar
             title={activeThread?.title ?? "New chat"}
+            models={models}
+            model={model}
+            asking={asking}
+            onModelChange={chooseModel}
             onHistory={() => setHistoryOpen(true)}
             onNew={startNewChat}
           />
@@ -279,7 +385,7 @@ export default function FieldWorkspace() {
             <AssessmentPanel props={selected?.properties} loadError={loadError} />
           </div>
 
-          <ChatThreadView messages={messages} asking={asking} />
+          <ChatThreadView messages={messages} asking={asking} onCancel={cancelAsk} />
 
           <ChatComposer
             value={question}
@@ -287,6 +393,7 @@ export default function FieldWorkspace() {
             disabled={!selectedId}
             onChange={setQuestion}
             onSubmit={ask}
+            onCancel={cancelAsk}
           />
 
           <ChatHistory

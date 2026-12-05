@@ -34,6 +34,9 @@ func New(cfg config.Settings, svc *service.Service) http.Handler {
 			"zoom":    14,
 		})
 	})
+	mux.HandleFunc("GET /api/models", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, svc.ListChatModels(r.Context()))
+	})
 	mux.HandleFunc("GET /api/parcels", func(w http.ResponseWriter, r *http.Request) {
 		body, err := svc.Parcels(r.Context())
 		if err != nil {
@@ -56,6 +59,18 @@ func New(cfg config.Settings, svc *service.Service) http.Handler {
 	})
 	mux.HandleFunc("GET /api/parcels/{parcel_id}/graph", func(w http.ResponseWriter, r *http.Request) {
 		body, err := svc.ParcelGraph(r.Context(), r.PathValue("parcel_id"))
+		if errors.Is(err, service.ErrUnknownParcel) {
+			writeDetail(w, http.StatusNotFound, "Unknown parcel")
+			return
+		}
+		if err != nil {
+			writeDetail(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, body)
+	})
+	mux.HandleFunc("GET /api/parcels/{parcel_id}/risk", func(w http.ResponseWriter, r *http.Request) {
+		body, err := svc.ParcelRisk(r.Context(), r.PathValue("parcel_id"))
 		if errors.Is(err, service.ErrUnknownParcel) {
 			writeDetail(w, http.StatusNotFound, "Unknown parcel")
 			return
@@ -141,6 +156,7 @@ func New(cfg config.Settings, svc *service.Service) http.Handler {
 		var body struct {
 			ParcelID string `json:"parcel_id"`
 			Question string `json:"question"`
+			Model    string `json:"model"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeDetail(w, http.StatusBadRequest, "Expected JSON with parcel_id")
@@ -154,7 +170,15 @@ func New(cfg config.Settings, svc *service.Service) http.Handler {
 			writeDetail(w, http.StatusBadRequest, "parcel_id is required")
 			return
 		}
-		result, err := svc.Answer(r.Context(), body.ParcelID, question)
+		result, err := svc.Answer(r.Context(), body.ParcelID, question, body.Model)
+		if err != nil && (errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled)) {
+			// Client aborted (UI Cancel); nothing useful to write back.
+			return
+		}
+		if err != nil && strings.Contains(err.Error(), "OLLAMA_LLM_MODELS") {
+			writeDetail(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		var missing service.NoAssessmentError
 		if errors.As(err, &missing) {
 			writeDetail(w, http.StatusConflict, missing.Error())
@@ -181,6 +205,9 @@ func New(cfg config.Settings, svc *service.Service) http.Handler {
 			"database":                  database,
 			"agromonitoring_configured": cfg.AgroConfigured(),
 			"ollama":                    cfg.OllamaBaseURL,
+			"llm_model":                 cfg.OllamaLLM,
+			"llm_models":                cfg.OllamaLLMs,
+			"embed_model":               cfg.OllamaEmbed,
 		})
 	})
 	return mux

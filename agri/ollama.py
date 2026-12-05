@@ -47,7 +47,7 @@ def chat_json(system: str, user: str) -> str:
                 "model": settings.ollama_llm_model,
                 "stream": False,
                 "format": schema,
-                "options": {"num_ctx": 8192},
+                "options": {"num_ctx": 2048, "num_predict": 256},
                 "messages": [
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},

@@ -9,6 +9,50 @@ import (
 	"agri-api/repo"
 )
 
+// compactFieldHistory keeps only recent signal rows for the Ollama prompt.
+// Full Agro catalogs (fetches, long forecasts, satellite galleries) blow num_ctx on small GPUs.
+func compactFieldHistory(full map[string]any) map[string]any {
+	if full == nil {
+		return map[string]any{}
+	}
+	out := map[string]any{}
+	if note, ok := full["weather_note"]; ok && note != nil {
+		out["weather_note"] = note
+	}
+	out["snapshots"] = tailAny(full["snapshots"], 5)
+	out["ndvi"] = tailAny(full["ndvi"], 5)
+	out["soil"] = tailAny(full["soil"], 3)
+	out["weather"] = tailAny(full["weather"], 7)
+	out["accumulated_temperature"] = tailAny(full["accumulated_temperature"], 3)
+	out["accumulated_precipitation"] = tailAny(full["accumulated_precipitation"], 3)
+	out["uvi"] = tailAny(full["uvi"], 3)
+	out["forecast_weather"] = tailAny(full["forecast_weather"], 3)
+	out["satellite"] = tailAny(full["satellite"], 3)
+	return out
+}
+
+func tailAny(value any, keep int) []any {
+	items, ok := value.([]any)
+	if !ok || len(items) == 0 {
+		// weather daily rollup uses []map[string]any
+		if maps, ok := value.([]map[string]any); ok {
+			if keep > 0 && len(maps) > keep {
+				maps = maps[len(maps)-keep:]
+			}
+			out := make([]any, 0, len(maps))
+			for _, row := range maps {
+				out = append(out, row)
+			}
+			return out
+		}
+		return []any{}
+	}
+	if keep > 0 && len(items) > keep {
+		items = items[len(items)-keep:]
+	}
+	return items
+}
+
 func (s *Service) fieldTimeline(ctx context.Context, parcelID string) (map[string]any, error) {
 	products, err := s.repo.Products(ctx, parcelID)
 	if err != nil {
