@@ -13,7 +13,7 @@ This prototype is a local stack: your Postgres stays on the host, Docker runs th
 | Layer | Role | Primary tech |
 |---|---|---|
 | Map & chat UI | Parcel map, field workspace, diagnostic chat | Next.js 15, React 19, MapLibre GL, Turf.js |
-| Query API | Parcels, Agro catalog, graph, chats, RAG + Ollama answers | Go 1.24, `pgx`, stdlib HTTP |
+| Query API | Parcels, Agro catalog, graph, chats, RAG + Ollama answers | Go 1.24, Fiber (fasthttp), `pgx` |
 | Data pipeline | Schema, parcels, NDVI, weather, assessments, FKG, seasonal loan risk, RAG index | Python 3, `agri` package, Apache Airflow 2.10 |
 | Database | Geometry, time series, assessments, embeddings, chat | PostgreSQL + PostGIS |
 | Vector tiles | Serve `parcels` as MVT | Martin |
@@ -28,13 +28,14 @@ This prototype is a local stack: your Postgres stays on the host, Docker runs th
 **Frontend (`web/`)**
 
 - **Next.js 15** + **React 19** + **TypeScript** — app shell on port `3001`; proxies `/api/*` to the Go API
+- **Tailwind CSS v4** operators in styles: `styles/theme.css` (`@import "tailwindcss"`, `@theme`, `@source`, `@layer`, `@utility`) and `styles/*.scss` (`@reference`, `@apply`, `@variant`, `@utility`) with **Nunito** (`next/font`). Note: the Tailwind entry file must stay `.css` because Sass would own `@import "tailwindcss"`.
 - **MapLibre GL** — interactive map, parcel fill/outline, selection
 - **Turf.js** (`@turf/bbox`, `@turf/boolean-point-in-polygon`, `@turf/helpers`) — click-in-polygon and fit-bounds; not used for topology analysis
 - **OpenFreeMap** — basemap style `https://tiles.openfreemap.org/styles/liberty` (OSM-derived tiles; no Mapbox token)
 
 **API (`server/`)**
 
-- **Go 1.24** HTTP service on port `8000`
+- **Go 1.24** + **Fiber v2** (valyala/fasthttp) service on port `8000`
 - **`github.com/jackc/pgx/v5`** — Postgres access
 - **`github.com/joho/godotenv`** — loads `.env`
 - Calls **Ollama** (`/api/chat` with a JSON `format` schema, `/api/embed` for RAG) and returns pinned/sanitized answers
@@ -176,7 +177,7 @@ python scripts\make_sample_ndvi.py
 
 ## Run the workflow
 
-The DAG `precision_ag_pipeline` is the run. It applies the schema, loads `data/parcels.geojson`, writes zonal NDVI, stores the AgroMonitoring catalog for each parcel, writes `parcel_assessments`, syncs the fuzzy knowledge graph (`fkg_nodes` / `fkg_edges`: `EXPERIENCED_STRESS` and `ADJACENT_TO`), then rebuilds seasonal history and rule-based loan-risk scores (`parcel_season_history` / `parcel_loan_risk`). `rag_index` embeds `data/corpus` with Ollama. Neither DAG has a schedule, so nothing calls the API until you trigger it. `GET /api/parcels/{id}/graph` returns that parcel’s triples. `GET /api/parcels/{id}/risk` returns seasonal history plus the history-based risk label. `python -m agri fkg` and `python -m agri risk` refresh those pieces without a full pipeline.
+The DAG `precision_ag_pipeline` is the run. It applies the schema, loads `data/parcels.geojson`, writes zonal NDVI, stores the AgroMonitoring catalog for each parcel, writes `parcel_assessments`, syncs the fuzzy knowledge graph (`fkg_nodes` / `fkg_edges`: seasonal `EXPERIENCED_STRESS`, `HAS_CAUSE`, `HAS_RISK`, `HAS_NDVI_TREND`, `GROWS`, widened `ADJACENT_TO`, and `NEAR_STRESS`), then rebuilds seasonal history and rule-based loan-risk scores (`parcel_season_history` / `parcel_loan_risk`). `rag_index` embeds `data/corpus` with Ollama. Neither DAG has a schedule, so nothing calls the API until you trigger it. `GET /api/parcels/{id}/graph` returns that parcel’s triples. `GET /api/parcels/{id}/risk` returns seasonal history plus the history-based risk label. `python -m agri fkg` and `python -m agri risk` refresh those pieces without a full pipeline. Run `risk` before `fkg` when loan-risk tables changed so `HAS_RISK` / `HAS_NDVI_TREND` stay current.
 
 ```powershell
 $env:AIRFLOW_HOME = "d:\Dr Khurram research\prototype\.airflow"
@@ -235,7 +236,7 @@ A click is tested with Turf against the parcel polygon, then the page asks `POST
 
 1. `assessment`: the newest fuzzy result from `parcel_assessments`
 2. `field_history`: stored weather and moisture snapshots in timestamp order
-3. `knowledge_graph`: triples from `fkg_edges`, currently `EXPERIENCED_STRESS` and `ADJACENT_TO`
+3. `knowledge_graph`: triples from `fkg_edges` (`EXPERIENCED_STRESS`, `HAS_CAUSE`, `HAS_RISK`, `HAS_NDVI_TREND`, `GROWS`, `ADJACENT_TO`, `NEAR_STRESS`); the chat prompt keeps up to 14 prioritized triples
 4. `notes`: retrieved agronomy notes from `agronomy_chunks`
 
 The confidence shown is copied from `cause_probability`. The diagnosis is copied from `top_cause`. The action is pinned to the fuzzy assessment action when one exists.
@@ -434,7 +435,7 @@ erDiagram
 | `chat_threads` | Field diagnostic chat sessions |
 | `chat_messages` | Messages inside each chat thread |
 | `fkg_nodes` | Knowledge-graph nodes (Parcel, CropSeason, …) |
-| `fkg_edges` | Triples: EXPERIENCED_STRESS, ADJACENT_TO, … |
+| `fkg_edges` | Triples: EXPERIENCED_STRESS, HAS_CAUSE, HAS_RISK, HAS_NDVI_TREND, GROWS, ADJACENT_TO, NEAR_STRESS, … |
 
 ## Diagnosis and answer flow
 

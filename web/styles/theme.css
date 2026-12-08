@@ -1,0 +1,71 @@
+@import "tailwindcss";
+
+@source "../app/**/*.{js,ts,jsx,tsx}";
+@source "../components/**/*.{js,ts,jsx,tsx}";
+@source "../lib/**/*.{js,ts,jsx,tsx}";
+
+@theme {
+  --font-sans: var(--font-nunito), "Nunito", ui-sans-serif, system-ui, sans-serif;
+  --font-display: var(--font-nunito), "Nunito", ui-sans-serif, system-ui, sans-serif;
+
+  --color-field-bg: #eef1f4;
+  --color-field-panel: #ffffff;
+  --color-field-panel-soft: #f7f9fb;
+  --color-field-line: #dbe1e8;
+  --color-field-text: #15202b;
+  --color-field-muted: #5b6b7c;
+  --color-field-accent: #1f6b45;
+  --color-field-accent-soft: #e5f3eb;
+  --color-field-user: #15202b;
+  --color-field-bad: #b42318;
+  --color-field-good: #1f6b45;
+
+  --shadow-field: 0 12px 40px rgba(21, 32, 43, 0.08);
+}
+
+/* Compat aliases used by existing component selectors. */
+:root {
+  color-scheme: light;
+  --bg: var(--color-field-bg);
+  --panel: var(--color-field-panel);
+  --panel-soft: var(--color-field-panel-soft);
+  --line: var(--color-field-line);
+  --text: var(--color-field-text);
+  --muted: var(--color-field-muted);
+  --accent: var(--color-field-accent);
+  --accent-soft: var(--color-field-accent-soft);
+  --user: var(--color-field-user);
+  --bad: var(--color-field-bad);
+  --good: var(--color-field-good);
+  --shadow: var(--shadow-field);
+  --font-body: var(--font-sans);
+}
+
+@layer base {
+  html,
+  body {
+    @apply h-full;
+  }
+
+  body {
+    @apply m-0 bg-field-bg font-sans text-field-text antialiased;
+    background-image:
+      radial-gradient(1000px 520px at 0% 0%, #e3ebe6 0%, transparent 50%),
+      radial-gradient(900px 480px at 100% 0%, #dfe7f0 0%, transparent 48%);
+    background-color: var(--color-field-bg);
+  }
+}
+
+@utility text-balance {
+  text-wrap: balance;
+}
+
+@utility scrollbar-thin-field {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-field-line) transparent;
+}
+
+@utility panel-soft {
+  background-color: var(--color-field-panel-soft);
+  border: 1px solid var(--color-field-line);
+}

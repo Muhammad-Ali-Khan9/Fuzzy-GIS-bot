@@ -53,12 +53,12 @@ def _pipeline() -> int:
     else:
         print("AGROMONITORING_API_KEY is empty, so weather was not fetched. Assessment will assume moisture 0.5.")
     print(f"assessments: {assess_all()}")
-    from agri.jobs.fkg import sync_all
-
-    print(f"fkg: {sync_all()}")
     from agri.jobs.loan_risk import refresh_all as refresh_loan_risk
 
     print(f"loan_risk: {refresh_loan_risk()}")
+    from agri.jobs.fkg import sync_all
+
+    print(f"fkg: {sync_all()}")
     return 0
 
 
@@ -78,7 +78,10 @@ def main() -> None:
     sub.add_parser("geospatial", help="Load parcels and compute NDVI")
     sub.add_parser("weather", help="Fetch AgroMonitoring weather and soil for every parcel and store it")
     sub.add_parser("assess", help="Write fuzzy assessments from stored NDVI and weather")
-    sub.add_parser("fkg", help="Sync fuzzy knowledge graph nodes and EXPERIENCED_STRESS / ADJACENT_TO edges")
+    sub.add_parser(
+        "fkg",
+        help="Sync FKG nodes and managed edges (stress, cause, risk, NDVI trend, grows, adjacency, near-stress)",
+    )
     sub.add_parser(
         "risk",
         help="Rebuild seasonal history + rule-based loan-risk scores (parcel_season_history / parcel_loan_risk)",

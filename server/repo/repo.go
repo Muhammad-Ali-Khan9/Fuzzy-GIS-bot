@@ -19,6 +19,7 @@ type Parcel struct {
 	ID          string
 	Name        string
 	Crop        *string
+	AreaHa      *float64
 	Geometry    *string
 	NDVI        *float64
 	NDVIDate    *time.Time
@@ -133,6 +134,7 @@ func (r *Repo) ListParcels(ctx context.Context) ([]Parcel, error) {
 			p.id,
 			p.name,
 			p.crop,
+			p.area_ha,
 			ST_AsGeoJSON(p.geom) AS geometry,
 			n.ndvi_mean,
 			n.obs_date,
@@ -182,7 +184,7 @@ func (r *Repo) ListParcels(ctx context.Context) ([]Parcel, error) {
 	for rows.Next() {
 		var row Parcel
 		if err := rows.Scan(
-			&row.ID, &row.Name, &row.Crop, &row.Geometry,
+			&row.ID, &row.Name, &row.Crop, &row.AreaHa, &row.Geometry,
 			&row.NDVI, &row.NDVIDate,
 			&row.Temp, &row.Humidity, &row.Rain, &row.Moisture, &row.WeatherMain, &row.WeatherDesc, &row.ObservedAt,
 			&row.Stress, &row.Cause, &row.Probability, &row.Actions, &row.Explanation, &row.AssessedAt,
@@ -192,6 +194,34 @@ func (r *Repo) ListParcels(ctx context.Context) ([]Parcel, error) {
 		parcels = append(parcels, row)
 	}
 	return parcels, rows.Err()
+}
+
+func (r *Repo) ParcelAreaHa(ctx context.Context, parcelID string) (float64, error) {
+	var area *float64
+	var geomArea *float64
+	err := r.pool.QueryRow(ctx, `
+		SELECT
+			area_ha,
+			CASE
+				WHEN geom IS NULL THEN NULL
+				ELSE ST_Area(geom::geography) / 10000.0
+			END AS geom_area_ha
+		FROM parcels
+		WHERE id = $1
+	`, parcelID).Scan(&area, &geomArea)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if area != nil && *area > 0 {
+		return *area, nil
+	}
+	if geomArea != nil && *geomArea > 0 {
+		return *geomArea, nil
+	}
+	return 0, nil
 }
 
 func (r *Repo) ListProducts(ctx context.Context) ([]Product, error) {

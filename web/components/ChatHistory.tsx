@@ -1,6 +1,7 @@
 "use client";
 
 import type { ChatThread } from "@/lib/chat";
+import { sanitizeText } from "@/lib/sanitizeText";
 
 type Props = {
   open: boolean;
@@ -64,9 +65,12 @@ export default function ChatHistory({
                 className={`history-item${thread.id === activeId ? " active" : ""}`}
               >
                 <button type="button" className="history-item-main" onClick={() => onSelect(thread.id)}>
-                  <span className="history-item-title">{thread.title}</span>
+                  <span className="history-item-title">
+                    {sanitizeText(thread.title, 120) || "Chat"}
+                  </span>
                   <span className="history-item-meta">
-                    {thread.parcelLabel || thread.parcelId || "No field"} · {formatWhen(thread.updatedAt)}
+                    {sanitizeText(thread.parcelLabel || thread.parcelId || "No field", 160)} ·{" "}
+                    {formatWhen(thread.updatedAt)}
                   </span>
                 </button>
                 <button

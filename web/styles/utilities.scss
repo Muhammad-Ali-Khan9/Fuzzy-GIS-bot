@@ -1,0 +1,6 @@
+﻿@reference "./theme.css";
+
+/* Extra @utility examples consumed via className in components. */
+@utility field-chip {
+  @apply inline-flex items-center rounded-full border border-field-line bg-field-panel-soft px-2.5 py-0.5 text-[0.75rem] font-semibold text-field-muted;
+}

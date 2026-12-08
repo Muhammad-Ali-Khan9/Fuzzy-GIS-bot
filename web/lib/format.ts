@@ -1,3 +1,5 @@
+import { sanitizeText } from "@/lib/sanitizeText";
+
 const PRODUCT_LABELS: Record<string, string> = {
   polygon: "Polygon",
   satellite: "Satellite",
@@ -17,29 +19,32 @@ const PRODUCT_LABELS: Record<string, string> = {
 export const PRODUCT_ORDER = Object.keys(PRODUCT_LABELS);
 
 export function num(value: number | null | undefined): string {
-  return value == null ? "–" : Number(value).toFixed(2);
+  if (value == null || !Number.isFinite(Number(value))) return "–";
+  return Number(value).toFixed(2);
 }
 
 export function label(value: string): string {
-  return value.replaceAll("_", " ");
+  return sanitizeText(value, 160).replaceAll("_", " ");
 }
 
 export function productLabel(name: string): string {
-  return PRODUCT_LABELS[name] ?? label(name);
+  const key = sanitizeText(name, 64);
+  return PRODUCT_LABELS[key] ?? label(key);
 }
 
 export function productStatus(status: string): { ok: boolean; text: string } {
-  if (status === "ok") return { ok: true, text: "Stored" };
-  if (/401|403|rejected the key/i.test(status)) return { ok: false, text: "Not on this plan" };
-  return { ok: false, text: status };
+  const clean = sanitizeText(status, 200);
+  if (clean === "ok") return { ok: true, text: "Stored" };
+  if (/401|403|rejected the key/i.test(clean)) return { ok: false, text: "Not on this plan" };
+  return { ok: false, text: clean || "Unavailable" };
 }
 
 export async function readError(response: Response): Promise<string> {
   try {
     const body = await response.json();
-    if (typeof body?.detail === "string") return body.detail;
+    if (typeof body?.detail === "string") return sanitizeText(body.detail, 500);
   } catch {
     /* response was not JSON */
   }
-  return response.statusText;
+  return sanitizeText(response.statusText, 200) || "Request failed";
 }

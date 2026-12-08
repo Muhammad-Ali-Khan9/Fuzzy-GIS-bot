@@ -1,4 +1,5 @@
 import type { ParcelProps, QueryResponse } from "@/lib/types";
+import { sanitizeText } from "@/lib/sanitizeText";
 
 export type ChatRole = "user" | "assistant" | "system";
 
@@ -21,28 +22,58 @@ export type ChatThread = {
   updatedAt: number;
 };
 
-type ApiThread = {
-  id: string;
-  title: string;
-  parcel_id: string | null;
-  parcel_label: string | null;
-  messages: Array<{
-    id: string;
-    role: ChatRole;
-    kind?: string;
-    text?: string;
-    answer?: QueryResponse;
-  }>;
-  created_at: string;
-  updated_at: string;
-};
-
 export const WELCOME_MESSAGE: ChatMessage = {
   id: "welcome",
   role: "assistant",
   kind: "welcome",
-  text: "Ask a question about this field. Replies appear here. The score above is from the fuzzy assessment.",
+  text: "This screen suggests a safe loan size from a farmer’s past seasons. The panel shows risk and a USD amount with and without interest. Chat explains the offer and how the crop looks now. Pick a question below or type your own.",
 };
+
+/** Suggested underwriting prompts — first item is the default composer text. */
+export const DEFAULT_LOAN_QUESTIONS: Array<{ label: string; question: string }> = [
+  {
+    label: "Safe loan size",
+    question:
+      "How much minimum safe loan in USD should this farmer get from the land history, with and without interest, to recover in record time?",
+  },
+  {
+    label: "With vs without interest",
+    question:
+      "Compare the safe USD loan for this parcel with and without interest, and say how much to repay each season.",
+  },
+  {
+    label: "Why this risk?",
+    question:
+      "Why is this parcel’s loan risk rated this way from land history, and how does that change the safe loan size?",
+  },
+  {
+    label: "Recovery time",
+    question:
+      "In how many seasons can this farmer safely repay the recommended loan, with and without interest?",
+  },
+  {
+    label: "High-risk cap",
+    question:
+      "If land history looks stressed, what is the maximum safe USD advance for this farmer and why is it capped?",
+  },
+  {
+    label: "Field reading impact",
+    question:
+      "What does the latest field reading add to the loan decision, and should the safe USD offer change because of it?",
+  },
+  {
+    label: "Lend or wait?",
+    question:
+      "Based on land-history risk and the safe loan offer, should a loan officer lend now, lend a smaller amount, or wait?",
+  },
+  {
+    label: "Neighbor / season story",
+    question:
+      "Summarize the multi-season land history that supports this loan risk and the dollar offer for this farmer.",
+  },
+];
+
+export const DEFAULT_QUESTION = DEFAULT_LOAN_QUESTIONS[0].question;
 
 export function newId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -64,8 +95,12 @@ export function createThread(parcelId: string | null, parcelLabel: string | null
 export function threadTitleFromMessages(messages: ChatMessage[]): string {
   const firstUser = messages.find((message) => message.role === "user" && message.text?.trim());
   if (!firstUser?.text) return "New chat";
-  const text = firstUser.text.trim().replace(/\s+/g, " ");
-  return text.length > 56 ? `${text.slice(0, 53)}…` : text;
+  const text = sanitizeText(firstUser.text, 56);
+  return text || "New chat";
+}
+
+export function threadHasUserChat(thread: ChatThread | null | undefined): boolean {
+  return Boolean(thread?.messages.some((message) => message.role === "user"));
 }
 
 export function upsertThread(threads: ChatThread[], thread: ChatThread): ChatThread[] {
@@ -73,60 +108,9 @@ export function upsertThread(threads: ChatThread[], thread: ChatThread): ChatThr
   return next.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-function fromApi(row: ApiThread): ChatThread {
-  return {
-    id: row.id,
-    title: row.title,
-    parcelId: row.parcel_id,
-    parcelLabel: row.parcel_label,
-    createdAt: Date.parse(row.created_at) || Date.now(),
-    updatedAt: Date.parse(row.updated_at) || Date.now(),
-    messages: (row.messages ?? []).map((message) => ({
-      id: message.id,
-      role: message.role,
-      kind: message.kind as ChatMessage["kind"],
-      text: message.text,
-      answer: message.answer,
-    })),
-  };
-}
-
-function toApi(thread: ChatThread): ApiThread {
-  return {
-    id: thread.id,
-    title: thread.title,
-    parcel_id: thread.parcelId,
-    parcel_label: thread.parcelLabel,
-    created_at: new Date(thread.createdAt).toISOString(),
-    updated_at: new Date(thread.updatedAt).toISOString(),
-    messages: thread.messages.map((message) => ({
-      id: message.id,
-      role: message.role,
-      kind: message.kind,
-      text: message.text,
-      answer: message.answer,
-    })),
-  };
-}
-
-export async function fetchThreads(): Promise<ChatThread[]> {
-  const response = await fetch("/api/chats");
-  if (!response.ok) throw new Error(await response.text());
-  const body = (await response.json()) as { threads: ApiThread[] };
-  return (body.threads ?? []).map(fromApi).sort((a, b) => b.updatedAt - a.updatedAt);
-}
-
-export async function persistThread(thread: ChatThread, create = false): Promise<ChatThread> {
-  const response = await fetch(create ? "/api/chats" : `/api/chats/${thread.id}`, {
-    method: create ? "POST" : "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(toApi(thread)),
-  });
-  if (!response.ok) throw new Error(await response.text());
-  return fromApi((await response.json()) as ApiThread);
-}
-
-export async function removeThread(id: string): Promise<void> {
-  const response = await fetch(`/api/chats/${id}`, { method: "DELETE" });
-  if (!response.ok) throw new Error(await response.text());
-}
+// Back-compat wrappers for older imports.
+export {
+  fetchChatThreads as fetchThreads,
+  persistChatThread as persistThread,
+  deleteChatThread as removeThread,
+} from "@/api/chats";

@@ -1,19 +1,26 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ModelsResponse, ParcelCollection, QueryResponse } from "@/lib/types";
+import type { ParcelCollection } from "@/lib/types";
 import {
   ChatMessage,
   ChatThread,
+  DEFAULT_LOAN_QUESTIONS,
+  DEFAULT_QUESTION,
   createThread,
-  fetchThreads,
   newId,
-  persistThread,
-  removeThread,
+  threadHasUserChat,
   threadTitleFromMessages,
   upsertThread,
 } from "@/lib/chat";
-import { readError } from "@/lib/format";
+import {
+  deleteChatThread,
+  fetchChatModels,
+  fetchChatThreads,
+  fetchParcelRisk,
+  persistChatThread,
+  postParcelQuery,
+} from "@/api";
 import MapCanvas from "@/components/MapCanvas";
 import ParcelPicker from "@/components/ParcelPicker";
 import AssessmentPanel from "@/components/AssessmentPanel";
@@ -22,11 +29,14 @@ import ChatComposer from "@/components/ChatComposer";
 import ChatHistory from "@/components/ChatHistory";
 import ChatToolbar from "@/components/ChatToolbar";
 import type { ChatModelOption } from "@/components/ModelPicker";
+import type { LoanOffer, ParcelLoanRisk } from "@/lib/types";
+import { parseLoanOffer, parseParcelLoanRisk } from "@/lib/loanRisk";
+import { useMapStore } from "@/lib/mapStore";
+import { sanitizeQueryResponse } from "@/lib/sanitizeAnswer";
+import { sanitizeModelId, sanitizeText, sanitizeTextSoft } from "@/lib/sanitizeText";
+import { sanitizeParcelId, sanitizeThreadId } from "@/lib/urlIds";
 
 const EMPTY: ParcelCollection = { type: "FeatureCollection", features: [] };
-
-const DEFAULT_QUESTION =
-  "Why does this parcel look the way it does, and what should be done?";
 
 const MODEL_STORAGE_KEY = "agri.chat.model";
 
@@ -38,10 +48,12 @@ const FALLBACK_MODELS: ChatModelOption[] = [
 ];
 
 function parcelLabel(collection: ParcelCollection, id: string | null): string | null {
-  if (!id) return null;
-  const feature = collection.features.find((item) => item.properties.id === id);
-  if (!feature) return id;
-  return `${feature.properties.id} · ${feature.properties.name}`;
+  const safeId = sanitizeParcelId(id);
+  if (!safeId) return null;
+  const feature = collection.features.find((item) => item.properties.id === safeId);
+  if (!feature) return safeId;
+  const name = sanitizeText(feature.properties.name, 120);
+  return name ? `${safeId} · ${name}` : safeId;
 }
 
 function isAbortError(error: unknown): boolean {
@@ -53,9 +65,14 @@ function isAbortError(error: unknown): boolean {
 
 export default function FieldWorkspace() {
   const [parcels, setParcels] = useState<ParcelCollection>(EMPTY);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [flyToId, setFlyToId] = useState<string | null>(null);
+  const selectedId = useMapStore((state) => state.selectedId);
+  const setSelectedId = useMapStore((state) => state.setSelectedId);
+  const setThreadId = useMapStore((state) => state.setThreadId);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [loanRisk, setLoanRisk] = useState<ParcelLoanRisk | null>(null);
+  const [loanOffer, setLoanOffer] = useState<LoanOffer | null>(null);
+  const [riskError, setRiskError] = useState<string | null>(null);
+  const [riskLoading, setRiskLoading] = useState(false);
   const [tileStatus, setTileStatus] = useState("Loading map…");
   const [question, setQuestion] = useState(DEFAULT_QUESTION);
   const [asking, setAsking] = useState(false);
@@ -65,14 +82,18 @@ export default function FieldWorkspace() {
   const [models, setModels] = useState<ChatModelOption[]>(FALLBACK_MODELS);
   const [model, setModel] = useState(() => {
     if (typeof window === "undefined") return FALLBACK_MODELS[0].id;
-    return window.localStorage.getItem(MODEL_STORAGE_KEY) || FALLBACK_MODELS[0].id;
+    return (
+      sanitizeModelId(window.localStorage.getItem(MODEL_STORAGE_KEY)) || FALLBACK_MODELS[0].id
+    );
   });
   const queryAbortRef = useRef<AbortController | null>(null);
 
   const chooseModel = useCallback((next: string) => {
-    setModel(next);
+    const safe = sanitizeModelId(next);
+    if (!safe) return;
+    setModel(safe);
     try {
-      window.localStorage.setItem(MODEL_STORAGE_KEY, next);
+      window.localStorage.setItem(MODEL_STORAGE_KEY, safe);
     } catch {
       // ignore quota / private mode
     }
@@ -82,19 +103,29 @@ export default function FieldWorkspace() {
     let cancelled = false;
     (async () => {
       try {
-        const response = await fetch("/api/models");
-        if (!response.ok) return;
-        const body = (await response.json()) as ModelsResponse;
+        const body = await fetchChatModels();
         if (cancelled || !body.models?.length) return;
-        setModels(body.models);
+        const cleaned: ChatModelOption[] = [];
+        for (const item of body.models) {
+          const id = sanitizeModelId(item.id);
+          if (!id) continue;
+          const label = item.label ? sanitizeText(item.label, 200) : "";
+          cleaned.push({
+            id,
+            available: Boolean(item.available),
+            ...(label ? { label } : {}),
+          });
+        }
+        if (!cleaned.length) return;
+        setModels(cleaned);
         setModel((current) => {
-          const preferred = current || body.default;
-          const match = body.models.find((item) => item.id === preferred && item.available);
+          const preferred = sanitizeModelId(current) || sanitizeModelId(body.default);
+          const match = cleaned.find((item) => item.id === preferred && item.available);
           if (match) return match.id;
           const fallback =
-            body.models.find((item) => item.id === body.default) ||
-            body.models.find((item) => item.available) ||
-            body.models[0];
+            cleaned.find((item) => item.id === sanitizeModelId(body.default)) ||
+            cleaned.find((item) => item.available) ||
+            cleaned[0];
           try {
             window.localStorage.setItem(MODEL_STORAGE_KEY, fallback.id);
           } catch {
@@ -125,8 +156,10 @@ export default function FieldWorkspace() {
 
   const save = useCallback(async (thread: ChatThread) => {
     setThreads((prev) => upsertThread(prev, thread));
+    // Drafts with only the welcome message stay local — no DB row, no ?thread=.
+    if (!threadHasUserChat(thread)) return thread;
     try {
-      const saved = await persistThread(thread);
+      const saved = await persistChatThread(thread);
       setThreads((prev) => upsertThread(prev, saved));
       return saved;
     } catch (error) {
@@ -136,15 +169,62 @@ export default function FieldWorkspace() {
   }, []);
 
   useEffect(() => {
+    useMapStore.getState().hydrateFromUrl();
+  }, []);
+
+  // Put ?thread= in the URL only for chats that already have a user message.
+  useEffect(() => {
+    const active = threads.find((thread) => thread.id === activeThreadId);
+    if (active && threadHasUserChat(active)) {
+      setThreadId(active.id);
+      return;
+    }
+    setThreadId(null);
+  }, [activeThreadId, threads, setThreadId]);
+
+  useEffect(() => {
+    function onPopState() {
+      useMapStore.getState().hydrateFromUrl();
+      const urlThread = sanitizeThreadId(useMapStore.getState().threadId);
+      if (!urlThread) return;
+      setThreads((prev) => {
+        const match = prev.find((item) => item.id === urlThread && threadHasUserChat(item));
+        if (!match) return prev;
+        setActiveThreadId(match.id);
+        if (match.parcelId) {
+          setSelectedId(match.parcelId, { focus: true, syncUrl: false });
+        }
+        return prev;
+      });
+    }
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [setSelectedId]);
+
+  useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const stored = await fetchThreads();
+        const stored = await fetchChatThreads();
         if (cancelled) return;
-        if (stored.length) {
-          setThreads(stored);
-          setActiveThreadId(stored[0].id);
-          if (stored[0].parcelId) setSelectedId(stored[0].parcelId);
+        const withChats = stored.filter(threadHasUserChat);
+        if (withChats.length) {
+          setThreads(withChats);
+          const urlThread = sanitizeThreadId(
+            typeof window !== "undefined"
+              ? new URLSearchParams(window.location.search).get("thread")
+              : null,
+          );
+          const fromUrl = urlThread ? withChats.find((item) => item.id === urlThread) : null;
+          const chosen = fromUrl ?? withChats[0];
+          setActiveThreadId(chosen.id);
+          setThreadId(chosen.id);
+          const parcelFromStore = useMapStore.getState().selectedId;
+          if (fromUrl?.parcelId) {
+            setSelectedId(fromUrl.parcelId, { syncUrl: true });
+          } else if (!parcelFromStore && chosen.parcelId) {
+            setSelectedId(chosen.parcelId, { syncUrl: true });
+          }
           return;
         }
       } catch (error) {
@@ -154,12 +234,12 @@ export default function FieldWorkspace() {
       const blank = createThread(null, null);
       setThreads([blank]);
       setActiveThreadId(blank.id);
-      void save(blank);
+      setThreadId(null);
     })();
     return () => {
       cancelled = true;
     };
-  }, [save]);
+  }, [setSelectedId, setThreadId]);
 
   const patchActive = useCallback(
     (updater: (thread: ChatThread) => ChatThread) => {
@@ -167,7 +247,7 @@ export default function FieldWorkspace() {
         const current = prev.find((thread) => thread.id === activeThreadId);
         if (!current) return prev;
         const next = updater(current);
-        void save(next);
+        if (threadHasUserChat(next)) void save(next);
         return upsertThread(prev, next);
       });
     },
@@ -184,26 +264,66 @@ export default function FieldWorkspace() {
     };
   }, []);
 
+  useEffect(() => {
+    const parcelId = sanitizeParcelId(selectedId);
+    if (!parcelId) {
+      setLoanRisk(null);
+      setLoanOffer(null);
+      setRiskError(null);
+      setRiskLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setRiskLoading(true);
+    setRiskError(null);
+    (async () => {
+      try {
+        const body = await fetchParcelRisk(parcelId, controller.signal);
+        if (controller.signal.aborted) return;
+        setLoanRisk(parseParcelLoanRisk(body.loan_risk));
+        setLoanOffer(parseLoanOffer(body.loan_offer ?? null));
+        setRiskError(null);
+      } catch (error) {
+        if (isAbortError(error) || controller.signal.aborted) return;
+        setLoanRisk(null);
+        setLoanOffer(null);
+        setRiskError(error instanceof Error ? error.message : "Could not load loan risk.");
+      } finally {
+        if (!controller.signal.aborted) setRiskLoading(false);
+      }
+    })();
+    return () => controller.abort();
+  }, [selectedId]);
+
   const startNewChat = useCallback(() => {
     cancelAsk();
-    const thread = createThread(selectedId, parcelLabel(parcels, selectedId));
-    setActiveThreadId(thread.id);
+    const draft = createThread(selectedId, parcelLabel(parcels, selectedId));
+    // Keep only chats that already have user messages; draft stays local until the first ask.
+    setThreads((prev) => [draft, ...prev.filter(threadHasUserChat)]);
+    setActiveThreadId(draft.id);
+    setThreadId(null);
     setQuestion(DEFAULT_QUESTION);
     setHistoryOpen(false);
-    void save(thread);
-  }, [cancelAsk, parcels, save, selectedId]);
+  }, [cancelAsk, parcels, selectedId, setThreadId]);
 
-  const onParcels = useCallback((collection: ParcelCollection, error: string | null) => {
-    setParcels(collection);
-    setLoadError(error);
-    const first = collection.features[0]?.properties.id ?? null;
-    setSelectedId((current) => current ?? first);
-  }, []);
+  const onParcels = useCallback(
+    (collection: ParcelCollection, error: string | null) => {
+      setParcels(collection);
+      setLoadError(error);
+      const current = useMapStore.getState().selectedId;
+      if (current) {
+        const exists = collection.features.some((feature) => feature.properties.id === current);
+        if (exists) return;
+      }
+      const first = collection.features[0]?.properties.id ?? null;
+      if (first) setSelectedId(first, { syncUrl: true });
+    },
+    [setSelectedId],
+  );
 
   const chooseParcel = useCallback(
     (id: string) => {
-      setSelectedId(id);
-      setFlyToId(id);
+      setSelectedId(id, { focus: true, syncUrl: true });
       const label = parcelLabel(parcels, id);
       patchActive((thread) => ({
         ...thread,
@@ -213,7 +333,7 @@ export default function FieldWorkspace() {
       }));
       setQuestion(DEFAULT_QUESTION);
     },
-    [parcels, patchActive],
+    [parcels, patchActive, setSelectedId],
   );
 
   const onMapSelect = useCallback(
@@ -226,48 +346,57 @@ export default function FieldWorkspace() {
 
   function openThread(id: string) {
     cancelAsk();
-    const thread = threads.find((item) => item.id === id);
-    if (!thread) return;
-    setActiveThreadId(id);
+    const safeId = sanitizeThreadId(id);
+    if (!safeId) return;
+    const thread = threads.find((item) => item.id === safeId);
+    if (!thread || !threadHasUserChat(thread)) return;
+    setThreads((prev) => [thread, ...prev.filter((item) => threadHasUserChat(item))]);
+    setActiveThreadId(safeId);
+    setThreadId(safeId);
     if (thread.parcelId) {
-      setSelectedId(thread.parcelId);
-      setFlyToId(thread.parcelId);
+      setSelectedId(thread.parcelId, { focus: true, syncUrl: true });
     }
     setQuestion(DEFAULT_QUESTION);
     setHistoryOpen(false);
   }
 
   async function deleteThread(id: string) {
+    const safeId = sanitizeThreadId(id);
+    if (!safeId) return;
     try {
-      await removeThread(id);
+      await deleteChatThread(safeId);
     } catch (error) {
       console.warn("chat delete failed", error);
     }
     setThreads((prev) => {
-      const next = prev.filter((thread) => thread.id !== id);
-      if (id === activeThreadId) {
+      const next = prev.filter((thread) => thread.id !== safeId && threadHasUserChat(thread));
+      if (safeId === activeThreadId) {
         if (next.length) {
           setActiveThreadId(next[0].id);
-          if (next[0].parcelId) setSelectedId(next[0].parcelId);
+          setThreadId(next[0].id);
+          if (next[0].parcelId) setSelectedId(next[0].parcelId, { syncUrl: true });
           return next;
         }
         const blank = createThread(selectedId, parcelLabel(parcels, selectedId));
         setActiveThreadId(blank.id);
-        void save(blank);
+        setThreadId(null);
         return [blank];
       }
       if (next.length) return next;
       const blank = createThread(selectedId, parcelLabel(parcels, selectedId));
       setActiveThreadId(blank.id);
-      void save(blank);
+      setThreadId(null);
       return [blank];
     });
   }
 
   async function ask() {
-    if (!selectedId || !question.trim() || !activeThreadId) return;
-    const asked = question.trim();
-    const label = parcelLabel(parcels, selectedId);
+    const parcelId = sanitizeParcelId(selectedId);
+    if (!parcelId || !question.trim() || !activeThreadId) return;
+    const asked = sanitizeTextSoft(question, 2000);
+    if (!asked) return;
+    const safeModel = sanitizeModelId(model) || FALLBACK_MODELS[0].id;
+    const fieldLabel = parcelLabel(parcels, parcelId);
     setQuestion(DEFAULT_QUESTION);
 
     queryAbortRef.current?.abort();
@@ -281,8 +410,8 @@ export default function FieldWorkspace() {
       const messagesNext = [...base, userMessage];
       return {
         ...thread,
-        parcelId: selectedId,
-        parcelLabel: label,
+        parcelId,
+        parcelLabel: fieldLabel,
         title: threadTitleFromMessages(messagesNext),
         messages: messagesNext,
         updatedAt: Date.now(),
@@ -290,14 +419,12 @@ export default function FieldWorkspace() {
     });
 
     try {
-      const response = await fetch("/api/query", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ parcel_id: selectedId, question: asked, model }),
+      const payload = await postParcelQuery({
+        parcelId,
+        question: asked,
+        model: safeModel,
         signal: controller.signal,
       });
-      if (!response.ok) throw new Error(await readError(response));
-      const payload = (await response.json()) as QueryResponse;
       if (controller.signal.aborted) return;
       patchActive((thread) => ({
         ...thread,
@@ -307,7 +434,7 @@ export default function FieldWorkspace() {
             id: newId(),
             role: "assistant",
             kind: "diagnosis",
-            answer: payload,
+            answer: sanitizeQueryResponse(payload),
           },
         ],
         updatedAt: Date.now(),
@@ -340,7 +467,10 @@ export default function FieldWorkspace() {
             answer: {
               answer: null,
               passages: [],
-              llm_error: error instanceof Error ? error.message : "The query failed.",
+              llm_error: sanitizeText(
+                error instanceof Error ? error.message : "The query failed.",
+                500,
+              ),
             },
           },
         ],
@@ -355,23 +485,21 @@ export default function FieldWorkspace() {
   }
 
   return (
-    <div className="workspace">
-      <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark">Field</span>
-          <span className="brand-sub">diagnostic</span>
+    <div className="workspace grid h-screen min-h-0 grid-rows-[auto_1fr]">
+      <header className="topbar flex items-center justify-between gap-4 border-b border-field-line bg-white/80 px-5 py-3.5 backdrop-blur">
+        <div className="brand flex items-baseline gap-2">
+          <span className="brand-mark font-display text-[1.35rem] font-bold tracking-tight">AcreRisk</span>
+          <span className="brand-sub text-[0.95rem] text-field-muted">loan screen</span>
         </div>
-        <p className="topbar-status">{tileStatus}</p>
+        <p className="topbar-status m-0 text-[0.85rem] text-field-muted">
+          {sanitizeText(tileStatus, 200)}
+        </p>
       </header>
 
-      <div className="workspace-body">
-        <section className="chat-pane" aria-label="Field chat">
+      <div className="workspace-body grid min-h-0 grid-cols-1 md:grid-cols-[minmax(360px,440px)_1fr]">
+        <section className="chat-pane relative min-h-0 border-r border-field-line bg-field-panel" aria-label="Loan risk explanation chat">
           <ChatToolbar
             title={activeThread?.title ?? "New chat"}
-            models={models}
-            model={model}
-            asking={asking}
-            onModelChange={chooseModel}
             onHistory={() => setHistoryOpen(true)}
             onNew={startNewChat}
           />
@@ -382,7 +510,14 @@ export default function FieldWorkspace() {
               props={selected?.properties}
               onChange={chooseParcel}
             />
-            <AssessmentPanel props={selected?.properties} loadError={loadError} />
+            <AssessmentPanel
+              props={selected?.properties}
+              loanRisk={loanRisk}
+              loanOffer={loanOffer}
+              riskError={riskError}
+              riskLoading={riskLoading}
+              loadError={loadError}
+            />
           </div>
 
           <ChatThreadView messages={messages} asking={asking} onCancel={cancelAsk} />
@@ -391,7 +526,11 @@ export default function FieldWorkspace() {
             value={question}
             asking={asking}
             disabled={!selectedId}
+            models={models}
+            model={model}
+            suggestions={DEFAULT_LOAN_QUESTIONS}
             onChange={setQuestion}
+            onModelChange={chooseModel}
             onSubmit={ask}
             onCancel={cancelAsk}
           />
@@ -407,13 +546,12 @@ export default function FieldWorkspace() {
           />
         </section>
 
-        <section className="map-pane" aria-label="Field map">
+        <section className="map-pane" aria-label="Farmer parcel map">
           <MapCanvas
             selected={selected}
             onParcels={onParcels}
             onSelect={onMapSelect}
             onStatus={setTileStatus}
-            flyToId={flyToId}
           />
         </section>
       </div>

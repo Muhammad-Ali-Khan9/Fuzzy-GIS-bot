@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/joho/godotenv"
@@ -28,6 +29,10 @@ type Settings struct {
 	CogInternalURL   string
 	Addr             string
 	Root             string
+	// Research defaults for risk-adjusted working-capital loan sizing (USD).
+	LoanUSDPerHa          float64
+	LoanAnnualInterest    float64
+	LoanSeasonYearFraction float64
 }
 
 func Load() Settings {
@@ -40,17 +45,20 @@ func Load() Settings {
 	}
 	models = ensureModel(models, llm)
 	return Settings{
-		DatabaseURL:      env("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/agri"),
-		AgroKey:          os.Getenv("AGROMONITORING_API_KEY"),
-		OllamaBaseURL:    strings.TrimRight(env("OLLAMA_BASE_URL", "http://localhost:11434"), "/"),
-		OllamaLLM:        llm,
-		OllamaLLMs:       models,
-		OllamaEmbed:      env("OLLAMA_EMBED_MODEL", "nomic-embed-text"),
-		MartinPublicURL:  strings.TrimRight(env("MARTIN_PUBLIC_URL", "http://localhost:3000"), "/"),
-		TitilerPublicURL: strings.TrimRight(env("TITILER_PUBLIC_URL", "http://localhost:8081"), "/"),
-		CogInternalURL:   env("COG_INTERNAL_URL", "file:///data/ndvi_sample.tif"),
-		Addr:             env("API_ADDR", "127.0.0.1:8000"),
-		Root:             root,
+		DatabaseURL:            env("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/agri"),
+		AgroKey:                os.Getenv("AGROMONITORING_API_KEY"),
+		OllamaBaseURL:          strings.TrimRight(env("OLLAMA_BASE_URL", "http://localhost:11434"), "/"),
+		OllamaLLM:              llm,
+		OllamaLLMs:             models,
+		OllamaEmbed:            env("OLLAMA_EMBED_MODEL", "nomic-embed-text"),
+		MartinPublicURL:        strings.TrimRight(env("MARTIN_PUBLIC_URL", "http://localhost:3000"), "/"),
+		TitilerPublicURL:       strings.TrimRight(env("TITILER_PUBLIC_URL", "http://localhost:8081"), "/"),
+		CogInternalURL:         env("COG_INTERNAL_URL", "file:///data/ndvi_sample.tif"),
+		Addr:                   env("API_ADDR", "127.0.0.1:8000"),
+		Root:                   root,
+		LoanUSDPerHa:           envFloat("LOAN_USD_PER_HA", 650),
+		LoanAnnualInterest:     envFloat("LOAN_ANNUAL_INTEREST", 0.12),
+		LoanSeasonYearFraction: envFloat("LOAN_SEASON_YEAR_FRACTION", 0.5),
 	}
 }
 
@@ -109,6 +117,18 @@ func env(name, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func envFloat(name string, fallback float64) float64 {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseFloat(raw, 64)
+	if err != nil || parsed < 0 {
+		return fallback
+	}
+	return parsed
 }
 
 func projectRoot() string {

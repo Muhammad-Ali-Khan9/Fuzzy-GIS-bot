@@ -3,6 +3,8 @@ package service
 import (
 	"encoding/json"
 	"math"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -164,10 +166,27 @@ func asFloat(value any) (float64, bool) {
 		return float64(number), true
 	case int:
 		return float64(number), true
+	case int32:
+		return float64(number), true
 	case int64:
+		return float64(number), true
+	case uint:
+		return float64(number), true
+	case uint32:
+		return float64(number), true
+	case uint64:
 		return float64(number), true
 	case json.Number:
 		parsed, err := number.Float64()
+		return parsed, err == nil
+	case json.RawMessage:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(string(number)), 64)
+		return parsed, err == nil
+	case []byte:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(string(number)), 64)
+		return parsed, err == nil
+	case string:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(number), 64)
 		return parsed, err == nil
 	default:
 		return 0, false

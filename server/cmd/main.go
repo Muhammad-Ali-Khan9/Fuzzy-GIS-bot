@@ -2,10 +2,7 @@ package main
 
 import (
 	"context"
-	"errors"
 	"log"
-	"net/http"
-	"time"
 
 	"agri-api/config"
 	"agri-api/repo"
@@ -21,13 +18,9 @@ func main() {
 	}
 	defer store.Close()
 
-	server := &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           router.New(cfg, service.New(store, cfg)),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	log.Printf("query API listening on http://%s", cfg.Addr)
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	app := router.New(cfg, service.New(store, cfg))
+	log.Printf("query API listening on http://%s (Fiber/fasthttp)", cfg.Addr)
+	if err := app.Listen(cfg.Addr); err != nil {
 		log.Fatal(err)
 	}
 }

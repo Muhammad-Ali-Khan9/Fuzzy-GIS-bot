@@ -105,9 +105,9 @@ def precision_ag_pipeline():
     assessed = assess_parcels()
     ndvi >> assessed
     stored >> assessed
+    risk = refresh_loan_risk()
     fkg = sync_fkg()
-    assessed >> fkg
-    fkg >> refresh_loan_risk()
+    assessed >> risk >> fkg
 
 
 precision_ag_pipeline()

@@ -7,7 +7,9 @@ import bbox from "@turf/bbox";
 import booleanPointInPolygon from "@turf/boolean-point-in-polygon";
 import { point } from "@turf/helpers";
 import type { MapConfig, ParcelCollection, ParcelFeature } from "@/lib/types";
-import { readError } from "@/lib/format";
+import { fetchCogInfo, fetchMapConfig, fetchMartinCatalog, fetchParcels } from "@/api";
+import { useMapStore } from "@/lib/mapStore";
+import { FocusControl } from "@/components/FocusControl";
 
 const EMPTY: ParcelCollection = { type: "FeatureCollection", features: [] };
 
@@ -16,7 +18,6 @@ type Props = {
   onParcels: (collection: ParcelCollection, error: string | null) => void;
   onSelect: (id: string) => void;
   onStatus: (status: string) => void;
-  flyToId: string | null;
 };
 
 function fitToFeature(map: Map, feature: ParcelFeature) {
@@ -35,14 +36,16 @@ function fitToFeature(map: Map, feature: ParcelFeature) {
   }
 }
 
-export default function MapCanvas({ selected, onParcels, onSelect, onStatus, flyToId }: Props) {
+export default function MapCanvas({ selected, onParcels, onSelect, onStatus }: Props) {
   const mapNode = useRef<HTMLDivElement>(null);
   const mapRef = useRef<Map | null>(null);
   const parcelsRef = useRef<ParcelCollection>(EMPTY);
   const onParcelsRef = useRef(onParcels);
   const onSelectRef = useRef(onSelect);
   const onStatusRef = useRef(onStatus);
-  const lastFlyRef = useRef<string | null>(null);
+  const applyingCameraRef = useRef(false);
+  const focusNonce = useMapStore((state) => state.focusNonce);
+  const selectedId = useMapStore((state) => state.selectedId);
 
   useEffect(() => {
     onParcelsRef.current = onParcels;
@@ -51,32 +54,63 @@ export default function MapCanvas({ selected, onParcels, onSelect, onStatus, fly
   }, [onParcels, onSelect, onStatus]);
 
   useEffect(() => {
+    useMapStore.getState().hydrateFromUrl();
+  }, []);
+
+  useEffect(() => {
     const node = mapNode.current;
     if (!node) return;
     let map: Map | null = null;
     let cancelled = false;
     const abort = new AbortController();
+    const store = useMapStore.getState();
 
     const fallback: MapConfig = {
       martin: "http://localhost:3000",
       titiler: "http://localhost:8081",
       cog_url: "file:///data/ndvi_sample.tif",
-      center: [73.097, 31.429],
-      zoom: 12,
+      center: [store.lng, store.lat],
+      zoom: store.zoom,
     };
 
     map = new maplibregl.Map({
       container: node,
       style: "https://tiles.openfreemap.org/styles/liberty",
-      center: fallback.center,
-      zoom: fallback.zoom,
+      center: [store.lng, store.lat],
+      zoom: store.zoom,
     });
     mapRef.current = map;
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
+    map.addControl(new FocusControl(), "top-right");
     map.on("error", (event) => {
-      // Tile 404s / offline basemap tiles should not break parcel selection.
       console.warn("maplibre:", event.error?.message ?? event.error);
     });
+
+    const pushCamera = () => {
+      if (!map || applyingCameraRef.current) return;
+      const center = map.getCenter();
+      useMapStore.getState().setCamera(
+        {
+          zoom: map.getZoom(),
+          lat: center.lat,
+          lng: center.lng,
+        },
+        { syncUrl: true },
+      );
+    };
+    map.on("moveend", pushCamera);
+
+    const onPopState = () => {
+      useMapStore.getState().hydrateFromUrl();
+      const next = useMapStore.getState();
+      if (!map) return;
+      applyingCameraRef.current = true;
+      map.jumpTo({ center: [next.lng, next.lat], zoom: next.zoom });
+      queueMicrotask(() => {
+        applyingCameraRef.current = false;
+      });
+    };
+    window.addEventListener("popstate", onPopState);
 
     map.on("load", async () => {
       if (!map || cancelled) return;
@@ -84,8 +118,7 @@ export default function MapCanvas({ selected, onParcels, onSelect, onStatus, fly
 
       let config = fallback;
       try {
-        const configResponse = await fetch("/api/config", { signal: abort.signal });
-        if (configResponse.ok) config = (await configResponse.json()) as MapConfig;
+        config = await fetchMapConfig(abort.signal);
       } catch {
         if (cancelled) return;
         config = fallback;
@@ -94,9 +127,7 @@ export default function MapCanvas({ selected, onParcels, onSelect, onStatus, fly
       let collection: ParcelCollection = EMPTY;
       let loadError: string | null = null;
       try {
-        const parcelResponse = await fetch("/api/parcels", { signal: abort.signal });
-        if (!parcelResponse.ok) throw new Error(await readError(parcelResponse));
-        collection = (await parcelResponse.json()) as ParcelCollection;
+        collection = await fetchParcels(abort.signal);
       } catch (error) {
         if (cancelled || (error instanceof DOMException && error.name === "AbortError")) return;
         collection = EMPTY;
@@ -110,14 +141,12 @@ export default function MapCanvas({ selected, onParcels, onSelect, onStatus, fly
       try {
         const tileUrl = `${config.titiler}/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?rescale=0,1&colormap_name=rdylgn&url=${encodeURIComponent(config.cog_url)}`;
         let bounds: [number, number, number, number] | undefined;
-        const infoResponse = await fetch(
-          `${config.titiler}/cog/info?url=${encodeURIComponent(config.cog_url)}`,
-          { signal: abort.signal },
-        );
-        if (infoResponse.ok) {
-          const info = (await infoResponse.json()) as { bounds?: number[] };
+        try {
+          const info = await fetchCogInfo(config.titiler, config.cog_url, abort.signal);
           const box = info.bounds;
           if (box && box.length === 4) bounds = [box[0], box[1], box[2], box[3]];
+        } catch {
+          /* bounds optional */
         }
         if (cancelled || !map) return;
         if (!map.getSource("ndvi")) {
@@ -137,11 +166,10 @@ export default function MapCanvas({ selected, onParcels, onSelect, onStatus, fly
 
       let martinLayer: string | null = null;
       try {
-        const catalogResponse = await fetch(`${config.martin}/catalog`, { signal: abort.signal });
-        if (!catalogResponse.ok) throw new Error(String(catalogResponse.status));
-        const catalog = await catalogResponse.json();
+        const catalog = await fetchMartinCatalog(config.martin, abort.signal);
         const tileMap = catalog.tiles || catalog;
-        martinLayer = Object.keys(tileMap).find((key) => key !== "sprites" && key !== "fonts") ?? null;
+        martinLayer =
+          Object.keys(tileMap).find((key) => key !== "sprites" && key !== "fonts") ?? null;
       } catch {
         if (cancelled) return;
         martinLayer = null;
@@ -199,9 +227,23 @@ export default function MapCanvas({ selected, onParcels, onSelect, onStatus, fly
         paint: { "line-color": "#c4a35a", "line-width": 3 },
       });
 
-      if (collection.features.length) {
+      const preferredId = useMapStore.getState().selectedId;
+      const initial =
+        (preferredId && collection.features.find((feature) => feature.properties.id === preferredId)) ||
+        collection.features[0] ||
+        null;
+      if (initial) {
+        (map.getSource("selected") as maplibregl.GeoJSONSource).setData({
+          type: "FeatureCollection",
+          features: [initial],
+        });
+      }
+
+      const fromUrl = useMapStore.getState().hydratedFromUrl && parseHashPresent();
+      if (!fromUrl && collection.features.length) {
         const [west, south, east, north] = bbox(collection);
         try {
+          applyingCameraRef.current = true;
           map.fitBounds(
             [
               [west, south],
@@ -209,14 +251,15 @@ export default function MapCanvas({ selected, onParcels, onSelect, onStatus, fly
             ],
             { padding: 48, maxZoom: 15 },
           );
+          map.once("moveend", () => {
+            applyingCameraRef.current = false;
+            pushCamera();
+          });
         } catch {
-          /* ignore */
+          applyingCameraRef.current = false;
         }
-        const initial = collection.features[0];
-        (map.getSource("selected") as maplibregl.GeoJSONSource).setData({
-          type: "FeatureCollection",
-          features: [initial],
-        });
+      } else {
+        pushCamera();
       }
 
       map.on("click", (event) => {
@@ -229,6 +272,7 @@ export default function MapCanvas({ selected, onParcels, onSelect, onStatus, fly
     return () => {
       cancelled = true;
       abort.abort();
+      window.removeEventListener("popstate", onPopState);
       map?.remove();
       mapRef.current = null;
     };
@@ -245,17 +289,24 @@ export default function MapCanvas({ selected, onParcels, onSelect, onStatus, fly
   }, [selected]);
 
   useEffect(() => {
-    if (!flyToId || flyToId === lastFlyRef.current) return;
+    if (!focusNonce) return;
     const map = mapRef.current;
-    const feature = parcelsRef.current.features.find((item) => item.properties.id === flyToId);
+    const id = selectedId || useMapStore.getState().selectedId;
+    const feature =
+      (selected && selected.properties.id === id ? selected : null) ||
+      parcelsRef.current.features.find((item) => item.properties.id === id) ||
+      null;
     if (!map || !feature) return;
-    lastFlyRef.current = flyToId;
     if (!map.isStyleLoaded()) {
       map.once("idle", () => fitToFeature(map, feature));
       return;
     }
     fitToFeature(map, feature);
-  }, [flyToId]);
+  }, [focusNonce, selected, selectedId]);
 
   return <div ref={mapNode} className="map-canvas" />;
+}
+
+function parseHashPresent(): boolean {
+  return Boolean(window.location.hash && window.location.hash.length > 1);
 }
