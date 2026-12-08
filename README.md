@@ -1,8 +1,12 @@
-# Precision agriculture prototype
+# Precision agriculture prototype (farmland loan analysis DSS)
+
+Local stack for **history-aware loan analysis on farm parcels**: multi-season NDVI/moisture → fuzzy cause → seasonal knowledge graph (FKG) → rule-based loan risk → deterministic USD loan offer (with / without interest) → **fact-locked** officer chat via Ollama.
 
 Airflow loads parcels, computes NDVI, stores AgroMonitoring weather and soil in Postgres, and writes a fuzzy score. Martin serves the parcel tiles. TiTiler serves the NDVI raster. Ollama runs in Docker with `make start`. Postgres is the one you start.
 
-Sample fields sit near 31.43 N, 73.10 E. They are synthetic polygons, not a real cadastre. Farmland samples can also be built from OpenStreetMap landuse polygons across Pakistan (see Tech stack below).
+This is a **grounded loan DSS**, not a GeoCredit-style default predictor: the LLM explains pinned risk and offer dollars; it must not invent new labels or amounts. Longer Sentinel-2 histories for evaluation can be pulled from the Copernicus Data Space Ecosystem (CDSE) with `scripts/cdse_openeo_ndvi_10k.py` (see below).
+
+Sample fields sit near 31.43 N, 73.10 E. They are synthetic polygons, not a real cadastre. Farmland samples can also be built from OpenStreetMap landuse polygons across Pakistan (see Tech stack and Helper scripts below).
 
 ## Tech stack and third-party services
 
@@ -20,8 +24,10 @@ This prototype is a local stack: your Postgres stays on the host, Docker runs th
 | Raster tiles | Preview / serve NDVI COG | TiTiler (GDAL) |
 | Local LLM / embeddings | Narrative JSON answers and corpus vectors | Ollama |
 | External field API | Weather, soil, NDVI history, UV, satellite scenes | AgroMonitoring (OpenWeather) |
+| Multi-year NDVI (optional) | Cloud-masked Sentinel-2 L2A parcel time series for research / eval | CDSE openEO (`SENTINEL2_L2A`) |
 | Basemap | Background map style and tiles | OpenFreeMap (Liberty style) |
 | Parcel geometry source (optional) | OSM farmland polygons for Pakistan samples | Geofabrik / OpenStreetMap |
+| Loan offer | Risk-capped USD principal + interest scenarios | Go `server/service/loan_offer.go` + `LOAN_*` env |
 
 ### Application runtimes
 
@@ -45,6 +51,7 @@ This prototype is a local stack: your Postgres stays on the host, Docker runs th
 - **Python 3** package installed with `pip install -e .`
 - **Apache Airflow 2.10.5** — DAGs `precision_ag_pipeline` and `rag_index` (Compose image or a host venv)
 - Key libraries: **psycopg**, **Shapely**, **rasterio**, **NumPy**, **SciPy**, **scikit-fuzzy**, **NetworkX**, **httpx**, **pyshp**, **python-dotenv**
+- Optional for CDSE history pulls: **openeo** (install in the CDSE OpenEO kernel or locally; not required for the day-to-day Agro pipeline)
 - Optional FastAPI/Uvicorn appear in `requirements.txt` for local helpers; the production-facing API for the map is the Go service
 
 ### Data stores and geospatial services
@@ -71,7 +78,18 @@ Postgres is intentionally outside Compose so Docker Desktop networking stays sim
 **OpenStreetMap / Geofabrik**
 
 - Optional farmland sample build: Geofabrik Pakistan landuse shapefile → `scripts/build_farmland_sample.py` → `data/pakistan_farmland_sample.geojson` (`PARCELS_PATH`)
+- Overpass pull for Punjab boxes: `scripts/fetch_pakistan_fields.py` → `data/pakistan_fields.geojson`
 - OSM data is © OpenStreetMap contributors (ODbL). Geofabrik redistributes country extracts for offline use
+
+**Copernicus Data Space Ecosystem (CDSE) / Sentinel-2**
+
+- Optional multi-year **Sentinel-2 Level-2A** NDVI for parcel history and paper-scale evaluation
+- Prefer **openEO** (`openeo.dataspace.copernicus.eu`) over bulk SAFE downloads or Creodias requester-pays S3
+- Collection: `SENTINEL2_L2A` (BOA reflectance + SCL cloud/scene classes)
+- Bands used: **B04** (red), **B08** (NIR), **SCL** → cloud-masked NDVI = `(B08 − B04) / (B08 + B04)`, zonal mean per polygon
+- Script: `scripts/cdse_openeo_ndvi_10k.py` (targets ~10k parcel-date rows by default)
+- Requires a CDSE account; JupyterLab may need a one-time access request ([JupyterHub](https://jupyterhub.dataspace.copernicus.eu/))
+- CDSE S3 (`eodata.dataspace.copernicus.eu`, provider-pays) is an alternate file-access path; not required if openEO jobs succeed
 
 **OpenFreeMap**
 
@@ -174,6 +192,102 @@ python -m venv .venv
 pip install -e .
 python scripts\make_sample_ndvi.py
 ```
+
+## Helper scripts
+
+| Script | Purpose |
+|---|---|
+| `scripts/make_sample_ndvi.py` | Build a local sample NDVI GeoTIFF from `data/parcels.geojson` for TiTiler / zonal demos |
+| `scripts/build_farmland_sample.py` | Sample OSM farmland polygons from a Geofabrik Pakistan landuse shapefile into `data/pakistan_farmland_sample.geojson` |
+| `scripts/fetch_pakistan_fields.py` | Overpass API pull of farmland/orchard ways in fixed Punjab bboxes → `data/pakistan_fields.geojson` |
+| `scripts/cdse_openeo_ndvi_10k.py` | CDSE openEO batch: Sentinel-2 L2A cloud-masked NDVI time series for many parcels (~10k rows default) |
+| `scripts/services.ps1` / `scripts/services.sh` | Host helpers used by `make start` / `make stop` |
+| `scripts/start_airflow.sh` | Convenience Airflow host bootstrap on Unix |
+
+Point `PARCELS_PATH` in `.env` at whichever GeoJSON you want the pipeline to load (for example `data/pakistan_farmland_sample.geojson`).
+
+## Multi-year Sentinel-2 NDVI via CDSE openEO
+
+Use this when AgroMonitoring’s short NDVI history is not enough for **seasonal loan-risk / FKG evaluation**. The goal is a table of parcel-date NDVI means, not terabytes of SAFE archives.
+
+### What “~10k rows” means
+
+Default sizing in `scripts/cdse_openeo_ndvi_10k.py`:
+
+| Dimension | Default | Role |
+|---|---|---|
+| Fields | first **100** polygons in the GeoJSON | `--max-fields` |
+| Years | **2019-01-01 → 2023-12-31** (5 years) | `--start` / `--end` |
+| Usable dates / year | **~20** after SCL cloud mask (estimate) | `--dates-per-year` (dry-run only) |
+| Expected rows | **~100 × 5 × 20 ≈ 10,000** | actual count varies with clouds and AOI |
+
+Output CSV default: `data/ndvi_s2_l2a_10k.csv`. Map into `ndvi_observations` with `source = 'sentinel2_l2a'` (parcel ids must match `parcels.id`).
+
+### Prerequisites
+
+1. CDSE account at [dataspace.copernicus.eu](https://dataspace.copernicus.eu/)
+2. JupyterLab access if you run on CDSE ([request once](https://documentation.dataspace.copernicus.eu/Applications/JupyterHub.html); often ~2 business days) → [jupyterhub.dataspace.copernicus.eu](https://jupyterhub.dataspace.copernicus.eu/)
+3. A GeoJSON **FeatureCollection** in EPSG:4326 with polygon/multipolygon geometries and `id` or `parcel_id` properties
+4. Python with `openeo` (preinstalled on the CDSE **OpenEO** kernel; locally `pip install openeo`)
+
+### Recommended collection
+
+Use **Sentinel-2 Level-2A** only for this path (`SENTINEL2_L2A` in openEO):
+
+- Orthorectified **BOA** surface reflectance
+- **SCL** scene classification for clouds / shadows
+- Compute NDVI from B04 + B08; keep SCL classes 4/5/6/7 (veg / bare / water / unclassified) by default
+
+Skip for this workflow: Sentinel-1, Sentinel-3/5P, European CLC products. Optional later: S2 Global Mosaics or coarse CLMS 300 m NDVI as a cross-check only.
+
+### Prefer openEO over S3
+
+| Access | When to use |
+|---|---|
+| **openEO** (this script) | Zonal NDVI for many parcels / years — CDSE computes, you download CSV |
+| **CDSE S3** `eodata.dataspace.copernicus.eu` | DIY band/COG reads; provider-pays; more ops work |
+| **Creodias S3** `eodata.cloudferro.com` | Avoid for this prototype (requester-pays) |
+
+### Commands
+
+Dry-run sizing (no login):
+
+```powershell
+python scripts\cdse_openeo_ndvi_10k.py --geojson data\pakistan_farmland_sample.geojson --dry-run
+```
+
+Smoke test (OIDC browser login, one seasonal GeoTIFF for the parcel bbox):
+
+```powershell
+python scripts\cdse_openeo_ndvi_10k.py --geojson data\pakistan_farmland_sample.geojson --smoke
+```
+
+Full ~10k batch job (OIDC login, then `create_job` / `start_and_wait`, CSV download):
+
+```powershell
+python scripts\cdse_openeo_ndvi_10k.py --geojson data\pakistan_farmland_sample.geojson
+```
+
+Tune toward ~10k if your estimate drifts:
+
+```powershell
+python scripts\cdse_openeo_ndvi_10k.py --geojson data\pakistan_fields.geojson --max-fields 80 --start 2020-01-01 --end 2024-12-31 --out data\ndvi_s2_l2a_10k.csv
+```
+
+On CDSE Jupyter: upload the script + GeoJSON, pick the **OpenEO** kernel (or Small server + `openeo`), run the same commands. The first `authenticate_oidc()` prints a URL — open it, sign in with your CDSE account, then return to the notebook/terminal.
+
+### After the CSV lands
+
+1. Ensure parcel ids in the CSV match rows in `parcels`
+2. Insert into `ndvi_observations` (`parcel_id`, `obs_date`, `ndvi_mean`, `source = 'sentinel2_l2a'`)
+3. Refresh seasons and risk: `python -m agri risk` (then `python -m agri fkg` if graph edges should follow)
+4. Use `sql/005_loan_risk_queries.sql` and history ablation (full history vs current-only) for evaluation
+
+Scale later (not the default script): ~500 fields × ~8 years × ~20–25 dates ≈ **~100k** rows — run year or tile batches with the same script flags.
+
+### Loan offer (USD)
+
+After risk is available, the Go API attaches a deterministic **loan offer** from parcel `area_ha` × configured USD/ha × risk capacity (`server/service/loan_offer.go`). Configure via env (see `server/config/config.go`): `LOAN_USD_PER_HA` (default 650), `LOAN_ANNUAL_INTEREST` (default 0.12), `LOAN_SEASON_YEAR_FRACTION` (default 0.5). Chat and the assessment panel show safe principal and with-interest totals; the LLM is instructed to copy those numbers, not invent new ones.
 
 ## Run the workflow
 
@@ -418,7 +532,7 @@ erDiagram
 | Table | Written by |
 |---|---|
 | `parcels` | geospatial load |
-| `ndvi_observations` | zonal mean of `data/ndvi_sample.tif`, or the latest AgroMonitoring NDVI mean |
+| `ndvi_observations` | zonal mean of `data/ndvi_sample.tif`, AgroMonitoring NDVI history/means, and optional CDSE Sentinel-2 L2A series (`source = 'sentinel2_l2a'`) from `scripts/cdse_openeo_ndvi_10k.py` |
 | `weather_observations` | one full current weather and soil body per API call |
 | `agro_products` | one full body per product per API call: polygon, satellite, NDVI history, weather, accumulated temperature and precipitation, soil, and UV |
 | `ndvi_readings` | each NDVI acquisition: mean, min, max, median, std, quartiles, clouds |
@@ -473,6 +587,7 @@ Those fields are stored in `parcel_assessments` and treated as authoritative by 
 
 - the pinned assessment
 - the pinned `loan_risk` row (label, score, rule, stressed seasons, streak, NDVI trend)
+- the deterministic `loan_offer` (USD principal, with/without interest, recovery seasons) when area and risk are available
 - seasonal history aggregates
 - the parcel's dated API history
 - the parcel knowledge graph
@@ -484,6 +599,7 @@ The API then pins key fields again after the model returns:
 - `answer.confidence = assessment.cause_probability`
 - `answer.action = assessment.actions[0]` when available
 - `answer.loan_risk_label` / `answer.loan_risk_score` from `parcel_loan_risk`
+- loan dollar amounts stay tied to `loan_offer` (grounded officer brief; no invented principals)
 
 This double pinning matters because users ask in generic language. A farmer or loan officer may type "What is wrong?" or "What should be done?" rather than "Does the moisture index support water stress?" The backend therefore has to keep the explanation aligned even when the wording is vague. Risk narrative stays pinned to the rule score the same way diagnosis stays pinned to fuzzy assessment.
 
